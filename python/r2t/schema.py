@@ -248,14 +248,16 @@ TABLES: dict[str, tuple[str, dict[str, str]]] = {
         "image": "the RV image that the program ran (images.id, raw 1.10); NULL for a "
                  "program that is not an RV image",
     }),
-    "images": ("RV images that programs ran (raw 1.10), deduplicated by sha256, in order of "
-               "first use. A source map belongs to an image when its image.bytes and "
+    "images": ("RV images that programs ran (raw 1.10), deduplicated by sha256 and base, in "
+               "order of first use. A source map belongs to an image when its image.bytes and "
                "image.sha256 are equal. The maps of the run are in sources/NAME.json.gz "
                "(gzip; format 1.11, sources/NAME.json before), listed in manifest.sources.", {
         "id": "image id (programs.image)",
         "file": "the file of an --image entry, as given; NULL for an image that an IMEM "
                 "copy placed",
         "imem": "the node path of the --image entry; NULL for a copied image",
+        "base": "IMEM offset of the image, the address it is linked at (raw 1.12; 0 "
+                "before): its pcs are in [base, base + bytes)",
         "bytes": "IMEM bytes of the image",
         "sha256": "hex SHA-256 of those bytes",
         "programs": "comma-separated names of the program records in the image",

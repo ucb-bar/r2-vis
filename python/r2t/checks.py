@@ -1,4 +1,4 @@
-"""The checks of trace-raw.md Section 8 (v1.11), plus a few format checks. Vectorized."""
+"""The checks of trace-raw.md Section 8 (v1.12), plus a few format checks. Vectorized."""
 
 from __future__ import annotations
 
@@ -34,6 +34,8 @@ def run(dump: RawDump, gids: np.ndarray, ch: Charges, stats: dict | None) -> lis
         errors += check_images(dump)
     if tuple(m.get("version", (1, 0))) >= (1, 11):
         errors += check_call_paths(dump)
+    if tuple(m.get("version", (1, 0))) >= (1, 12):
+        errors += check_image_bases(dump)
     errors += check_write_channels(m, slots)
     if not dump.partial:
         errors += check_program_owners(ch)
@@ -79,7 +81,8 @@ def check_dst_granules(dump: RawDump) -> list[str]:
 
 def check_images(dump: RawDump) -> list[str]:
     """Raw 1.10: a program's image exists and holds a record of the program's name; a task
-    has a pc exactly when its program has an image, and the pc is inside that image."""
+    has a pc exactly when its program has an image, and the pc is inside that image (raw
+    1.12: in [base, base + bytes), the image's IMEM offsets)."""
     images = dump.manifest.get("images") or []
     progs = dump.records["programs"]
     progs = progs[np.lexsort((progs["start"], progs["nu"]))]
@@ -94,7 +97,7 @@ def check_images(dump: RawDump) -> list[str]:
         elif names[i] not in images[k].get("programs", []):
             errors.append(f"programs: {names[i]} on node {int(progs['nu'][i])} runs image {k}, "
                           f"which has no record named {names[i]}")
-    tasks, has_image, k, size = task_images(dump)
+    tasks, has_image, k, base, size = task_images(dump)
     pc, pc_null = optional_field(tasks, "pc")
     bad = ~pc_null & ~has_image
     if bad.any():
@@ -104,18 +107,31 @@ def check_images(dump: RawDump) -> list[str]:
     if bad.any():
         errors.append(f"tasks: {int(bad.sum())} tasks of an RV program without a pc, first gid "
                       f"{int(tasks['gid'][np.flatnonzero(bad)[0]])}")
-    bad = ~pc_null & has_image & (pc.astype(np.int64) >= size)
+    at = pc.astype(np.int64)
+    bad = ~pc_null & has_image & ((at < base) | (at >= base + size))
     if bad.any():
         i = int(np.flatnonzero(bad)[0])
         errors.append(f"tasks: {int(bad.sum())} pcs outside their image, first gid "
                       f"{int(tasks['gid'][i])}: pc {int(pc[i]):#x}, image {int(k[i])} of "
-                      f"{int(size[i])} B")
+                      f"{int(size[i])} B at {int(base[i]):#x}")
     return errors
 
 
-def task_images(dump: RawDump) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+def check_image_bases(dump: RawDump) -> list[str]:
+    """Raw 1.12: every image has a base, a non-negative IMEM offset."""
+    images = dump.manifest.get("images") or []
+    bad = [i for i, x in enumerate(images)
+           if not isinstance(x.get("base"), int) or x["base"] < 0]
+    if bad:
+        return [f"manifest.images: {len(bad)} images without a base, first {bad[0]}"]
+    return []
+
+
+def task_images(dump: RawDump) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray,
+                                         np.ndarray]:
     """The tasks in gid order, and per task: its program has an image, that image's index
-    (len(images) when none) and its bytes (0 when none)."""
+    (len(images) when none), its base (raw 1.12; 0 before and when none) and its bytes (0
+    when none)."""
     images = dump.manifest.get("images") or []
     progs = dump.records["programs"]
     progs = progs[np.lexsort((progs["start"], progs["nu"]))]
@@ -126,17 +142,19 @@ def task_images(dump: RawDump) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.n
     found = ~np.asarray(owner.is_null())
     row = np.asarray(owner.fill_null(0)).astype(np.int64)
     if not len(progs):
-        return tasks, np.zeros(len(tasks), bool), np.full(len(tasks), len(images)), np.zeros(len(tasks), np.int64)
+        zero = np.zeros(len(tasks), np.int64)
+        return tasks, np.zeros(len(tasks), bool), np.full(len(tasks), len(images)), zero, zero
     has_image = found & ~image_null[row]
     k = np.where(has_image, np.minimum(image[row], len(images)), len(images))
     size = np.array([x["bytes"] for x in images] + [0], dtype=np.int64)
-    return tasks, has_image, k, size[k]
+    base = np.array([x.get("base", 0) for x in images] + [0], dtype=np.int64)
+    return tasks, has_image, k, base[k], size[k]
 
 
 def check_call_paths(dump: RawDump) -> list[str]:
     """Raw 1.11: call_paths is a list of non-empty lists of offsets; a task with a
     call_path has a pc, its call_path is an index of call_paths, and every offset of that
-    path is inside the image of the task's program."""
+    path is inside the image of the task's program (raw 1.12: in [base, base + bytes))."""
     paths = dump.manifest.get("call_paths") or []
     errors = []
     bad_paths = [i for i, x in enumerate(paths) if not isinstance(x, list) or not x
@@ -144,7 +162,7 @@ def check_call_paths(dump: RawDump) -> list[str]:
     if bad_paths:
         errors.append(f"manifest.call_paths: {len(bad_paths)} paths are not non-empty lists of "
                       f"offsets, first {bad_paths[0]}: {paths[bad_paths[0]]!r}")
-    tasks, has_image, _, size = task_images(dump)
+    tasks, has_image, _, base, size = task_images(dump)
     path, path_null = optional_field(tasks, "call_path")
     pc_null = optional_field(tasks, "pc")[1]
     gid = tasks["gid"]
@@ -157,17 +175,19 @@ def check_call_paths(dump: RawDump) -> list[str]:
         i = int(np.flatnonzero(bad)[0])
         errors.append(f"tasks: {int(bad.sum())} call_paths are not an index of manifest."
                       f"call_paths ({len(paths)} paths), first gid {int(gid[i])}: {int(path[i])}")
-    # the largest offset of each path against the image of each task that uses it
-    widest = np.array([max(x) if isinstance(x, list) and x and i not in bad_paths else -1
-                       for i, x in enumerate(paths)] + [-1], dtype=np.int64)
+    # the smallest and largest offset of each path against the image of each task that
+    # uses it
+    ok = [isinstance(x, list) and x and i not in bad_paths for i, x in enumerate(paths)]
+    widest = np.array([max(x) if o else -1 for x, o in zip(paths, ok)] + [-1], dtype=np.int64)
+    lowest = np.array([min(x) if o else 0 for x, o in zip(paths, ok)] + [0], dtype=np.int64)
     used = ~path_null & (path.astype(np.int64) < len(paths))
-    top = widest[np.where(used, path, len(paths)).astype(np.int64)]
-    bad = used & has_image & (top >= size)
+    row = np.where(used, path, len(paths)).astype(np.int64)
+    bad = used & has_image & ((lowest[row] < base) | (widest[row] >= base + size))
     if bad.any():
         i = int(np.flatnonzero(bad)[0])
         errors.append(f"tasks: {int(bad.sum())} call paths with an offset outside the image of "
                       f"the task's program, first gid {int(gid[i])}: path {int(path[i])} "
-                      f"{paths[int(path[i])]}, image of {int(size[i])} B")
+                      f"{paths[int(path[i])]}, image of {int(size[i])} B at {int(base[i]):#x}")
     return errors
 
 

@@ -212,12 +212,13 @@ def resources_table(m: dict, bus_class: list[str], ceiling: np.ndarray,
 
 def images_table(m: dict) -> pa.Table:
     """The RV images that programs ran (raw 1.10 `images`; empty before): programs.image
-    refers to the row index."""
+    refers to the row index. `base` is the IMEM offset of the image (raw 1.12; 0 before)."""
     images = m.get("images") or []
     return pa.table({
         "id": pa.array(range(len(images)), pa.int32()),
         "file": pa.array([x.get("file") for x in images], pa.string()),
         "imem": pa.array([x.get("imem") for x in images], pa.string()),
+        "base": pa.array([x.get("base", 0) for x in images], pa.int64()),
         "bytes": pa.array([x["bytes"] for x in images], pa.int64()),
         "sha256": pa.array([x["sha256"] for x in images], pa.string()),
         "programs": pa.array([",".join(x.get("programs", [])) for x in images], pa.string()),
