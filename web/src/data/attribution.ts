@@ -3,7 +3,8 @@
 // (>= 0), a program -2 - programs.id, or -1 (no owner: a dump before raw 1.6). The owners
 // are also grouped by (lane, task kind) and by task kind (a program stays its own group,
 // no owner is one group), for the queries with more owners than flightlines.
-import { isDict, type Column } from './parquet/decode'
+import { type Column } from './parquet/decode'
+import { EnumLabeler, type EnumLabels } from './labels'
 import { fileKey, type TraceFile } from './tracefile'
 
 export interface AttributionRequest {
@@ -18,9 +19,12 @@ export interface AttributionRequest {
    * [t0, t1) and end by maxEnd */
   blocks: { t0: number; t1: number; maxEnd: number }[]
   /** tasks.parquet (the lane and kind of each owner) and the opcode names (the kind of a
-   * task without a label kind) */
+   * task without a label) */
   tasks: TraceFile
   opcodes: string[]
+  /** the label's enum fields and their format (labels.ts enumSchema): a task's kind is its
+   * label with those fields */
+  labels: { format: string; fields: string[] }
   /** per real resource: the virtual id of its rate class 0, else -1 (views-design 7.2) */
   classBase?: Int32Array
   /** the attribution scope: only owners inside it count (per gid and per programs row:
@@ -92,9 +96,10 @@ export function setTaskKinds(key: string, value: TaskKinds): void {
   taskKinds = { key, value: Promise.resolve(value) }
 }
 
-/** The task kinds from decoded columns of tasks (all rows, in gid order): the label field
- * kind, else the opcode name (the names that readTaskKinds gives). */
-export function taskKindsOf(gid: Int32Array, lane: Int32Array, opcode: Int32Array, kind: Column | undefined, opcodes: string[]): TaskKinds {
+/** The task kinds from decoded columns of tasks (all rows, in gid order): the label with
+ * its enum fields (labels.ts enumLabels), else the opcode name (the names that
+ * readTaskKinds gives). */
+export function taskKindsOf(gid: Int32Array, lane: Int32Array, opcode: Int32Array, labels: EnumLabels, opcodes: string[]): TaskKinds {
   const out: TaskKinds = { gid, lane, kind: new Int32Array(gid.length), kinds: [] }
   const index = new Map<string, number>()
   const kindOf = (name: string) => {
@@ -106,12 +111,11 @@ export function taskKindsOf(gid: Int32Array, lane: Int32Array, opcode: Int32Arra
     }
     return k
   }
-  const dict = kind && isDict(kind) ? kind : null
-  const dictKind = dict ? dict.dict.map(kindOf) : []
+  const labelKind = labels.names.map(kindOf)
   const opKind = opcodes.map(kindOf)
   for (let i = 0; i < gid.length; i++) {
-    const k = dict ? dict.codes[i] : -1
-    out.kind[i] = k >= 0 ? dictKind[k] : opKind[opcode[i]] ?? kindOf(`opcode ${opcode[i]}`)
+    const k = labels.codes[i]
+    out.kind[i] = k >= 0 ? labelKind[k] : opKind[opcode[i]] ?? kindOf(`opcode ${opcode[i]}`)
   }
   return out
 }
@@ -121,15 +125,15 @@ export function resetAttribution(): void {
   taskKinds = null
 }
 
-/** The task kinds of tasks.parquet, read once per trace: the label field kind, else the
- * opcode name. */
+/** The task kinds of tasks.parquet, read once per trace: the label with its enum fields,
+ * else the opcode name. */
 function readTaskKinds(req: AttributionRequest, read: ReadGroup, groupsOf: () => Promise<number>): Promise<TaskKinds> {
   const key = fileKey(req.tasks)
   if (taskKinds?.key === key) return taskKinds.value
   const value = (async () => {
     const groups = await groupsOf()
     const parts: Record<string, Column>[] = []
-    for (let g = 0; g < groups; g++) parts.push(await read('tasks', req.tasks, g, ['gid', 'lane', 'kind', 'opcode']))
+    for (let g = 0; g < groups; g++) parts.push(await read('tasks', req.tasks, g, ['gid', 'lane', 'opcode', ...req.labels.fields]))
     const rows = parts.reduce((n, c) => n + (c.gid as Int32Array).length, 0)
     const out: TaskKinds = { gid: new Int32Array(rows), lane: new Int32Array(rows), kind: new Int32Array(rows), kinds: [] }
     const index = new Map<string, number>()
@@ -142,18 +146,19 @@ function readTaskKinds(req: AttributionRequest, read: ReadGroup, groupsOf: () =>
       }
       return k
     }
+    const labeler = new EnumLabeler(req.labels.format, req.labels.fields)
     let at = 0
     for (const c of parts) {
       const gid = c.gid as Int32Array
-      const kind = c.kind && isDict(c.kind) ? c.kind : null
+      const label = labeler.label(req.labels.fields.map((f) => c[f]), gid.length)
       const opcode = c.opcode as Int32Array
-      const dictKind = kind ? kind.dict.map(kindOf) : []
+      const labelKind = labeler.names.map(kindOf)
       const opKind = req.opcodes.map(kindOf)
       out.gid.set(gid, at)
       out.lane.set(c.lane as Int32Array, at)
       for (let i = 0; i < gid.length; i++) {
-        const k = kind ? kind.codes[i] : -1
-        out.kind[at + i] = k >= 0 ? dictKind[k] : opKind[opcode[i]] ?? kindOf(`opcode ${opcode[i]}`)
+        const k = label[i]
+        out.kind[at + i] = k >= 0 ? labelKind[k] : opKind[opcode[i]] ?? kindOf(`opcode ${opcode[i]}`)
       }
       at += gid.length
     }

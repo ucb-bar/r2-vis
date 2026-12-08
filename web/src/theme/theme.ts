@@ -32,6 +32,25 @@ export interface Theme {
   radiusS: number
 }
 
+/** Token values of a theme from the style sheets (tokens.css), without changing the page's
+ * theme: the values of the `:root` rule, and for dark those of `:root[data-theme="dark"]`
+ * over them. A token in no rule is absent. */
+export function themeTokens(mode: 'light' | 'dark', names: string[]): Record<string, string> {
+  const out: Record<string, string> = {}
+  const take = (style: CSSStyleDeclaration) => {
+    for (const n of names) { const v = style.getPropertyValue(n).trim(); if (v) out[n] = v }
+  }
+  const rules: CSSStyleRule[] = []
+  for (const sheet of [...document.styleSheets]) {
+    let list: CSSRuleList
+    try { list = sheet.cssRules } catch { continue }   // a sheet of another origin
+    for (const r of [...list]) if (r instanceof CSSStyleRule) rules.push(r)
+  }
+  for (const r of rules) if (r.selectorText === ':root') take(r.style)
+  if (mode === 'dark') for (const r of rules) if (r.selectorText === ':root[data-theme="dark"]') take(r.style)
+  return out
+}
+
 export function readTheme(el: Element = document.documentElement): Theme {
   const css = getComputedStyle(el)
   const v = (name: string) => css.getPropertyValue(name).trim()

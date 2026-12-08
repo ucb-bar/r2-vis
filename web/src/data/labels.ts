@@ -1,5 +1,5 @@
 // Task labels from the label field columns, in the manifest's label format.
-import { isDict } from './columns'
+import { isDict, type Column, type DictColumn } from './columns'
 import type { WorkerPool } from './pool'
 import type { Trace } from './trace'
 
@@ -60,6 +60,92 @@ export function taskLabel(trace: Trace, task: number): string | null {
     return String(v)
   })
   return missing ? null : s
+}
+
+/** The label format with its enum fields only: the numeric fields and the literal text next
+ * to them are left out ("{kind} s{step} l{layer} u{unit} #{idx}" gives "{kind}"); text
+ * between two enum fields stays ("{kernel}{norm}{bias}" stays as it is). */
+export function enumFormat(format: string, enumFields: Set<string>): string {
+  const parts = format.split(/(\{\w+\})/)   // literal text at even indexes, fields at odd
+  const numeric = (k: number) => k % 2 === 1 && k < parts.length && !enumFields.has(parts[k].slice(1, -1))
+  return parts.filter((p, k) => (k % 2 === 1 ? enumFields.has(p.slice(1, -1)) : !(numeric(k - 1) || numeric(k + 1))))
+    .join('').trim()
+}
+
+/** Per task, its label with the enum fields only (enumFormat) as an index into `names`; -1
+ * for a task whose enum fields are NULL (no label) and in a dump without enum fields. */
+export interface EnumLabels { codes: Int32Array; names: string[] }
+
+/** The enum fields of a trace's labels (manifest fields with an enum list) and the label
+ * format with those fields only: what the attribution worker needs to label tasks. */
+export function enumSchema(trace: Trace): { format: string; fields: string[] } {
+  const fields = trace.manifest.label.fields.filter((f) => f.enum?.length).map((f) => f.name)
+  return { format: fields.length ? enumFormat(trace.manifest.label.format, new Set(fields)) : '', fields }
+}
+
+/** Labels tasks with their enum fields (`format` from enumSchema), one batch of columns at a
+ * time (row groups with dictionaries of their own): a label name has one index across the
+ * batches. In a batch, new names are added in the order of the dict codes (for one field:
+ * its dict order). */
+export class EnumLabeler {
+  readonly names: string[] = []
+  private ids = new Map<string, number>()
+
+  constructor(private format: string, private fields: string[]) {}
+
+  /** The label index per row of a batch (-1: a field NULL, or not a dict column). */
+  label(cols: (Column | undefined)[], rows: number): Int32Array {
+    const codes = new Int32Array(rows).fill(-1)
+    if (!this.fields.length || cols.some((c) => !c || !isDict(c))) return codes
+    const dicts = cols as DictColumn[]
+    const at = new Map(this.fields.map((f, k) => [f, k]))
+    // a key per combination of dict codes (a mixed-radix number; a string where the number
+    // would not be exact)
+    const radix = dicts.map((col) => Math.max(1, col.dict.length))
+    const exact = radix.reduce((x, y) => x * y, 1) <= Number.MAX_SAFE_INTEGER
+    const keys: (number | string | null)[] = new Array(rows)
+    const first = new Map<number | string, number>()   // key -> its first row
+    for (let i = 0; i < rows; i++) {
+      let key: number | string = exact ? 0 : ''
+      let none = false
+      for (let k = 0; k < dicts.length; k++) {
+        const code = dicts[k].codes[i]
+        if (code < 0) { none = true; break }
+        key = exact ? (key as number) * radix[k] + code : `${key},${code}`
+      }
+      keys[i] = none ? null : key
+      if (!none && !first.has(key)) first.set(key, i)
+    }
+    const order = [...first.keys()].sort((x, y) => (exact ? (x as number) - (y as number) : String(x).localeCompare(String(y))))
+    const idOf = new Map<number | string, number>()
+    for (const key of order) {
+      const row = first.get(key) as number
+      const name = this.format.replace(/\{(\w+)\}/g, (_, f: string) => {
+        const col = dicts[at.get(f) as number]
+        return col.dict[col.codes[row]]
+      })
+      let id = this.ids.get(name)
+      if (id === undefined) { id = this.names.length; this.names.push(name); this.ids.set(name, id) }
+      idOf.set(key, id)
+    }
+    for (let i = 0; i < rows; i++) { const key = keys[i]; if (key !== null) codes[i] = idOf.get(key) as number }
+    return codes
+  }
+}
+
+const enumLabels_ = new WeakMap<Trace, EnumLabels>()
+
+/** The tasks' labels with the enum fields only (cached per trace). */
+export function enumLabels(trace: Trace): EnumLabels {
+  let out = enumLabels_.get(trace)
+  if (!out) {
+    const { format, fields } = enumSchema(trace)
+    const labeler = new EnumLabeler(format, fields)
+    const codes = labeler.label(fields.map((f) => trace.facts.tasks.cols[f]), trace.facts.tasks.rows)
+    out = { codes, names: labeler.names }
+    enumLabels_.set(trace, out)
+  }
+  return out
 }
 
 /** Per task: 1 if another task has the same label (sharedLabels, built in a worker at

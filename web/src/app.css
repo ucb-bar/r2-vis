@@ -66,6 +66,11 @@ table.report th { color: var(--color-ink-secondary); font-weight: 500; border-bo
 .legend { display: flex; flex-wrap: wrap; gap: var(--space-2) var(--space-5); align-items: center; }
 .legend-title { color: var(--color-ink-muted); }
 .legend-item { display: inline-flex; align-items: center; gap: var(--space-2); }
+.legend-names { display: inline-flex; flex-wrap: wrap; column-gap: 0.3em; min-width: 0; }
+.legend-names > span > span { white-space: nowrap; }
+.legend-opcode { display: flex; flex-direction: column; gap: var(--space-1); }
+.legend-group { padding-left: var(--space-5); }
+.swatch.blank { visibility: hidden; }
 .swatch { width: 12px; height: 10px; border-radius: 2px; display: inline-block; }
 .swatch.line { height: 2px; background: var(--color-accent); }
 .timeline-body { flex: 1; min-height: 0; display: flex; }

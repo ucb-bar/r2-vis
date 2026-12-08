@@ -4,7 +4,7 @@
 import type { Attribution, AttributionRequest, AttributionScope, OwnerGroup, Usage, UsageRequest } from '../data/attribution'
 import type { ChargeCache, ChargeGroup } from '../data/charges'
 import { isDict } from '../data/columns'
-import { taskLabel, taskName } from '../data/labels'
+import { enumSchema, taskLabel, taskName } from '../data/labels'
 import { programSpans, type ProgramSpan } from '../data/programs'
 import { ATTRIBUTION_WORKER, type WorkerPool } from '../data/pool'
 import type { Trace } from '../data/trace'
@@ -13,8 +13,9 @@ import { amount as formatAmount, count, cycles, num, pct, rate, relative, short,
 import { TIP_ITEMS, tipList, type TipContent, type TipItem, type TipRow, type TipSection } from '../ui/Tooltip'
 import type { BlockSelection } from '../state/blocks'
 import { DEFAULT_PREFS, type ViewPrefs } from '../state/viewprefs'
-import type { Theme } from '../theme/theme'
-import { lineSlots, taskSlots, type LegendEntry } from './colors'
+import { themeTokens, type Theme } from '../theme/theme'
+import { OPCODE_SLOTS, OTHER, lineSlots, taskSlots, type LegendEntry, type ShadeRef } from './colors'
+import { familyOf, hex, otherLabelsShade } from '../theme/shades'
 import { ArrowBatch, DepIndex, type ArrowStyle } from './deps'
 import { drawLane, taskAt, wideTasks, type ChunkIndex } from './lanes'
 import { blend, LaneRaster, pack, rgba, RowRaster, type RowColors, type SlotColors } from './raster'
@@ -155,6 +156,8 @@ export class TimelineRenderer {
   readonly source: RowSource
   readonly slots: Uint8Array
   readonly legend: LegendEntry[]
+  /** the palette indexes from FIRST_SHADE on (colors.ts) */
+  readonly shades: ShadeRef[]
   readonly chunks: ChunkIndex
   readonly res: ResourceInfo[]
   readonly deps: DepIndex
@@ -239,6 +242,7 @@ export class TimelineRenderer {
   readonly lineSlots: string[]
   fabricOpen = new Set<string>()
   private barInk: string[] = []
+  private paletteValue: string[] | null = null
   private gridX: number[] = []
   private dpr = 1
   private depNote = false
@@ -257,9 +261,10 @@ export class TimelineRenderer {
     this.themeValue = theme
     this.rec = recorded(trace)
     this.source = new RowSource(trace, this.rec)
-    const { slots, legend } = taskSlots(trace)
+    const { slots, legend, shades } = taskSlots(trace)
     this.slots = slots
     this.legend = legend
+    this.shades = shades
     const tc = trace.facts.tasks.cols
     const cc = trace.facts.chunks.cols
     this.chunks = { first: trace.lanes.chunkFirst, count: tc.n_chunks as Int32Array,
@@ -303,6 +308,39 @@ export class TimelineRenderer {
     this.rowColors.clear()
     this.slotColors = null
     this.barInk = []
+    this.paletteValue = null
+  }
+
+  /** The task colors by palette index (taskSlots): the series, "other", then the colors of
+   * the label groups in this theme (theme/shades.ts familyOf; past SHADES: the "other
+   * labels" shade). */
+  palette(): string[] {
+    if (!this.paletteValue) {
+      const th = this.themeValue
+      const base = [...th.series, th.seriesOther]
+      const rgb = (c: string) => rgba(c).slice(0, 3) as [number, number, number]
+      // both themes (the hues of a family are chosen on both), the current one last read; a
+      // theme whose tokens are not in the style sheets: the current one alone
+      const names = [...th.series.map((_, i) => `--series-${i + 1}`), '--series-other', '--color-surface']
+      const tones = (['light', 'dark'] as const).map((m) => themeTokens(m, names))
+        .filter((tk) => names.every((n) => tk[n] !== undefined))
+        .map((tk) => ({ base: names.slice(0, -1).map((n) => rgb(tk[n])), surface: rgb(tk['--color-surface']) }))
+      const surface = rgb(th.surface)
+      const same = (x: number[], y: number[]) => x.every((v, i) => v === y[i])
+      let cur = tones.findIndex((t) => same(t.surface, surface) && same(t.base[0], rgb(base[0])))
+      if (cur < 0) { tones.splice(0, tones.length, { base: base.map(rgb), surface }); cur = 0 }
+      const of = new Map<number, [number, number, number][]>()
+      const shadeOf = ({ base: slot, step }: ShadeRef) => {
+        if (!of.has(slot)) {
+          const others = OPCODE_SLOTS.filter((o) => o !== slot)
+          of.set(slot, familyOf(tones.map((t) => ({ base: t.base[slot], surface: t.surface, others: others.map((o) => t.base[o]) }))).colors[cur])
+        }
+        const list = of.get(slot) as [number, number, number][]
+        return hex(step < list.length ? list[step] : otherLabelsShade(rgb(base[slot])))
+      }
+      this.paletteValue = [...base, ...this.shades.map(shadeOf)]
+    }
+    return this.paletteValue
   }
 
   get plotWidth(): number {
@@ -827,7 +865,7 @@ export class TimelineRenderer {
   private inkOn(slot: number): string {
     if (this.barInk.length === 0) {
       const th = this.themeValue
-      this.barInk = [...th.series, th.seriesOther].map((c) => {
+      this.barInk = this.palette().map((c) => {
         const [r, g, b] = rgba(c).map((v) => {
           const s = v / 255
           return s <= 0.04045 ? s / 12.92 : ((s + 0.055) / 1.055) ** 2.4
@@ -843,7 +881,7 @@ export class TimelineRenderer {
       const th = this.themeValue
       const surface = rgba(th.surface)
       const sheer: [number, number, number, number] = [surface[0], surface[1], surface[2], 140]
-      this.slotColors = [...th.series, th.seriesOther].map((c) => {
+      this.slotColors = this.palette().map((c) => {
         const bar = blend(rgba(c), surface)
         return { bar: pack(bar), chunk: pack(blend(sheer, bar)) }
       })
@@ -1319,8 +1357,8 @@ export class TimelineRenderer {
     const members = row.kind === 'fabric' ? this.source.fabrics[row.id].members : [row.id]
     const { t0, cpp } = this.view
     const { task, start, end, frac } = u.res
-    const slots = this.theme.series.length + 1
-    const slotOf = (k: number) => Math.min(slots - 1, this.slots[u.tasks[k]] ?? slots - 1)
+    const slots = this.palette().length
+    const slotOf = (k: number) => { const sl = this.slots[u.tasks[k]]; return sl === undefined || sl >= slots ? OTHER : sl }
     let out: Float64Array[] | null = null
     const acc: (Float64Array | null)[] = Array.from({ length: slots }, () => null)
     for (const r of members) {
@@ -1517,7 +1555,7 @@ export class TimelineRenderer {
     const th = this.theme
     const top = AXIS + 3
     const bottom = this.height - 3
-    const colors = [...th.series, th.seriesOther]
+    const colors = this.palette()
     const c = this.trace.facts.tasks.cols
     ctx.save()
     ctx.font = `${th.fontSizeXs}px ${th.fontSans}`
@@ -1598,7 +1636,7 @@ export class TimelineRenderer {
   private drawUsage(ctx: CanvasRenderingContext2D, row: Row, y: number, n: number, base: number, h: number): void {
     const px = this.usagePixels(row, n)
     if (!px) return
-    const colors = [...this.theme.series, this.theme.seriesOther]
+    const colors = this.palette()
     const cum = new Float64Array(n)
     ctx.save()
     ctx.globalAlpha = 0.75
@@ -1650,7 +1688,7 @@ export class TimelineRenderer {
     return { key, req: { usage: files.get('usage.parquet') ?? null, charges, resources, t,
       a: r?.a ?? 0, b: r?.b ?? 0,
       blocks: this.trace.manifest.charge_blocks.map((b) => ({ t0: b.t0, t1: b.t1, maxEnd: b.max_end })),
-      tasks, opcodes: this.trace.dims.opcodes.map((o) => String(o.name)), classBase: this.trace.classBase,
+      tasks, opcodes: this.trace.dims.opcodes.map((o) => String(o.name)), labels: enumSchema(this.trace), classBase: this.trace.classBase,
       scope: this.attributionScope } }
   }
 

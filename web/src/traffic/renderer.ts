@@ -5,7 +5,7 @@
 import type { ChargeCache } from '../data/charges'
 import type { Trace } from '../data/trace'
 import type { Theme } from '../theme/theme'
-import { isDict } from '../data/columns'
+import { enumLabels } from '../data/labels'
 import { num, pct, rate, relative, short, splitPath } from '../ui/format'
 import { tipList, type TipContent, type TipRow } from '../ui/Tooltip'
 import { recorded, type Recorded } from '../timeline/rows'
@@ -728,8 +728,8 @@ export class TrafficRenderer {
     if (gid >= 0) {
       const row = this.taskRow(gid)
       if (row < 0) return 'not in the trace'
-      const kind = this.trace.facts.tasks.cols.kind
-      if (kind && isDict(kind) && kind.codes[row] >= 0) return kind.dict[kind.codes[row]]
+      const { codes, names } = enumLabels(this.trace)
+      if (codes[row] >= 0) return names[codes[row]]
       const op = (this.trace.facts.tasks.cols.opcode as Int32Array)[row]
       return String(this.trace.dims.opcodes[op]?.name ?? `opcode ${op}`)
     }

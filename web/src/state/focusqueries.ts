@@ -6,6 +6,7 @@ import { taskKindsOf, type Attribution, type AttributionRequest, type Attributio
 import { ATTRIBUTION_WORKER, type WorkerPool } from '../data/pool'
 import type { Trace } from '../data/trace'
 import { fileKey } from '../data/tracefile'
+import { enumLabels, enumSchema } from '../data/labels'
 import { linkFor, parentSpawns, programIndex, taskRowOfGid, type LoadedMap } from '../source/links'
 import { itemKey, type FocusItem, type FocusQueries, type FocusTime } from './focus'
 
@@ -70,7 +71,7 @@ export function shareTaskKinds(trace: Trace, pool: WorkerPool): void {
   const tasks = trace.reader.files.get('tasks.parquet')
   const c = trace.facts.tasks.cols
   if (!tasks || !c.gid || !c.lane || !c.opcode) return
-  const kinds = taskKindsOf((c.gid as Int32Array).slice(), (c.lane as Int32Array).slice(), c.opcode as Int32Array, c.kind,
+  const kinds = taskKindsOf((c.gid as Int32Array).slice(), (c.lane as Int32Array).slice(), c.opcode as Int32Array, enumLabels(trace),
     trace.dims.opcodes.map((o) => String(o.name)))
   void pool.compute({ op: 'taskKinds', key: fileKey(tasks), kinds }, [kinds.gid.buffer, kinds.lane.buffer, kinds.kind.buffer], ATTRIBUTION_WORKER)
 }
@@ -120,7 +121,7 @@ export function focusQueries(trace: Trace, maps: LoadedMap[], pool: WorkerPool, 
       if (!charges || !tasks || !resources.length) return []
       const req: AttributionRequest = { usage: files.get('usage.parquet') ?? null, charges, resources: [...resources],
         t: 't' in time ? time.t : null, a: 't' in time ? 0 : time.a, b: 't' in time ? 0 : time.b,
-        blocks: blocksOf(trace), tasks, opcodes: trace.dims.opcodes.map((o) => String(o.name)), classBase: trace.classBase,
+        blocks: blocksOf(trace), tasks, opcodes: trace.dims.opcodes.map((o) => String(o.name)), labels: enumSchema(trace), classBase: trace.classBase,
         scope: scopeMasks(trace, scope()) }
       const res = await pool.compute<Attribution>({ op: 'attribute', req }, [], ATTRIBUTION_WORKER)
       const out: number[] = []

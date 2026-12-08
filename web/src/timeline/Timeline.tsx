@@ -15,7 +15,7 @@ import { OTHER } from './colors'
 import { Minimap } from './Minimap'
 import { Tooltip, type TipContent } from '../ui/Tooltip'
 import { taskName } from '../data/labels'
-import { short } from '../ui/format'
+import { count, short } from '../ui/format'
 import { linkFor } from '../source/links'
 import { AXIS, GUTTER, MAX_SMOOTH, MODE_NAME, TimelineRenderer, type AttributeTo } from './renderer'
 import { DRAG_PX, TimeInput } from './timeinput'
@@ -707,14 +707,38 @@ function reorderTarget(r: TimelineRenderer, from: number, y: number): { from: nu
 }
 
 function Legend({ renderer }: { renderer: TimelineRenderer }) {
+  // the shades are computed per theme: drawn again after the renderer has the new theme
+  const [, setThemeVersion] = useState(0)
+  useEffect(() => onThemeChange(() => requestAnimationFrame(() => setThemeVersion((v) => v + 1))), [])
+  const palette = renderer.palette()
   return (
     <div className="legend">
-      {renderer.legend.map((e) => (
+      {renderer.legend.map((e) => (e.groups ? (
+        // an opcode with label groups: its name, then one row per group with its shade
+        <div key={`${e.slot}:${e.names[0]}`} className="legend-opcode">
+          <span className="legend-item"><span className="swatch blank" />{e.names[0]}</span>
+          {e.groups.map((g) => (
+            <span key={g.name} className="legend-item legend-group" title={`${g.name}: ${count(g.tasks)} tasks`}>
+              <span className="swatch" style={{ background: palette[g.color] }} />
+              <span className="legend-names">
+                <span>{g.label.split(/(?<=\+)/).map((p, j) => <span key={j}>{j > 0 && <wbr />}{p}</span>)}</span>
+              </span>
+            </span>
+          ))}
+        </div>
+      ) : (
         <span key={e.slot} className="legend-item">
           <span className="swatch" style={{ background: e.slot === OTHER ? 'var(--series-other)' : `var(--series-${e.slot + 1})` }} />
-          {e.names.join(', ')}
+          {/* a long name wraps at its spaces and after a "+" only */}
+          <span className="legend-names">
+            {e.names.map((n, k) => (
+              <span key={n}>
+                {`${n}${k < e.names.length - 1 ? ',' : ''}`.split(/(?<=\+)/).map((p, j) => <span key={j}>{j > 0 && <wbr />}{p}</span>)}
+              </span>
+            ))}
+          </span>
         </span>
-      ))}
+      )))}
     </div>
   )
 }
