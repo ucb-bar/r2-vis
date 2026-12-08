@@ -131,6 +131,8 @@ def convert(raw_dir: Path, out: Path, stats: dict | None,
     tables["usage"] = timeline.usage_table(ch, block)
 
     errors = checks.run(dump, gids, ch, stats)
+    for w in dump.warnings:
+        print(f"warning: {w}", file=sys.stderr)
     for name, nbytes in dump.dropped_bytes.items():
         print(f"warning: {name}: dropped a partial last record of {nbytes} bytes",
               file=sys.stderr)

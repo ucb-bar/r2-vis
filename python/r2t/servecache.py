@@ -2,7 +2,7 @@
 under the given directories, and the conversion of a raw dump on first open into a cache.
 
 * A processed trace is a directory with manifest.json and views.sql; a raw dump has
-  manifest.json and tasks.bin (or tasks.bin.zst) and no views.sql. A scan descends into up to
+  manifest.json and tasks.bin (or tasks.bin.zst, tasks.bin.gz) and no views.sql. A scan descends into up to
   `depth` levels of directories below a given directory (so it finds A/B/C/trace at depth 3),
   not into hidden directories, node_modules, the cache, symbolic links, or the inside of a
   trace or a dump. It stats files only.
@@ -13,8 +13,9 @@ under the given directories, and the conversion of a raw dump on first open into
   in a subprocess with this interpreter, into a temporary directory that is renamed when it
   is done; one conversion at a time per dump (a lock file, also across servers) and at most
   MAX_CONVERSIONS at once.
-* The last write of a raw dump is the newest mtime of its .bin files, manifest.json and
-  summary.json (one scandir of the dump, stat only); of a processed trace, its manifest.json.
+* The last write of a raw dump is the newest mtime of its record files (.bin, .bin.zst,
+  .bin.gz), manifest.json and summary.json (one scandir of the dump, stat only); of a
+  processed trace, its manifest.json.
 * The status of a raw dump: "running" (no summary.json, and a write in the last RUNNING_S
   seconds: a run in progress, not converted), "converting" (seconds elapsed), "ready",
   "stale" (the conversion is older than the dump's last write, or of an older format),
@@ -36,6 +37,8 @@ import threading
 import time
 from dataclasses import dataclass
 from pathlib import Path
+
+from r2t.raw import RECORD_SUFFIXES
 
 DEFAULT_DEPTH = 3
 MAX_CONVERSIONS = 2
@@ -61,7 +64,7 @@ def kind_of(path: Path) -> str | None:
         return None
     if os.path.isfile(path / "views.sql"):
         return "trace"
-    if os.path.isfile(path / "tasks.bin") or os.path.isfile(path / "tasks.bin.zst"):
+    if any(os.path.isfile(path / f"tasks{s}") for s in RECORD_SUFFIXES):
         return "raw"
     return None
 
@@ -110,14 +113,14 @@ def scan(roots: tuple[Path, ...], depth: int, cache: Path | None) -> list[Found]
 
 
 def last_write(path: Path, raw: bool) -> float:
-    """The newest mtime of a raw dump's .bin files, manifest.json and summary.json; of a
+    """The newest mtime of a raw dump's record files, manifest.json and summary.json; of a
     processed trace, its manifest.json."""
     if not raw:
         return os.path.getmtime(path / "manifest.json")
     newest = 0.0
     with os.scandir(path) as entries:
         for e in entries:
-            if e.name in ("manifest.json", "summary.json") or e.name.endswith((".bin", ".bin.zst")):
+            if e.name in ("manifest.json", "summary.json") or e.name.endswith(RECORD_SUFFIXES):
                 newest = max(newest, e.stat().st_mtime)
     return newest
 

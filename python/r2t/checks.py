@@ -495,6 +495,8 @@ def check_entries(dump: RawDump, gids: np.ndarray) -> list[str]:
     known = present(tg, gid[~gid_null].astype(np.int64))
     if not known.all():
         errors.append(f"entries: {int((~known).sum())} gids without a task record")
+    if len(tg) == 0:                    # no task records: nothing more to compare against
+        return errors
     row = np.searchsorted(tg, gid.astype(np.int64))
     has = ~gid_null & (row < len(tg))
     has[has] &= tg[row[has]] == gid[has]

@@ -23,6 +23,8 @@ class RawDump:
     records: dict[str, np.ndarray]
     dropped_bytes: dict[str, int] = field(default_factory=dict)
     absent: list[str] = field(default_factory=list)
+    # a record file in more than one form with equal contents (raw.record_bytes)
+    warnings: list[str] = field(default_factory=list)
 
     @property
     def partial(self) -> bool:
@@ -61,12 +63,22 @@ def load(raw_dir: Path) -> RawDump:
             raise FormatError(f"manifest.records has no layout for {name}")
         check_layout(name, layout)
         dtype = raw.record_dtype(layout)
-        path = raw.file_path(raw_dir, name)
-        if path is None:
+        try:
+            data, warning = raw.record_bytes(raw_dir, name)
+        except ValueError as e:
+            raise FormatError(str(e)) from None
+        if warning:
+            dump.warnings.append(warning)
+        if data is None:
+            # A file that the dump does not write (filters.records, trace-raw 1.1) may be
+            # absent; a written one must be there (an empty file is an empty table).
+            written = (manifest.get("filters") or {}).get("records")
+            if written is None or name in written:
+                raise FormatError(f"{raw_dir}: the manifest lists the {name} records, but there is "
+                                  f"no {name}.bin (or {name}.bin.zst, {name}.bin.gz)")
             dump.absent.append(name)
             dump.records[name] = np.zeros(0, dtype=dtype)
             continue
-        data = raw.read_bytes(path)
         whole = len(data) // dtype.itemsize * dtype.itemsize
         if whole != len(data):
             dump.dropped_bytes[name] = len(data) - whole

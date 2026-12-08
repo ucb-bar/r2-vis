@@ -3,6 +3,7 @@ access."""
 
 from __future__ import annotations
 
+import gzip
 import json
 from pathlib import Path
 
@@ -85,16 +86,47 @@ def null_of(dtype: np.dtype) -> int:
     return int(np.iinfo(dtype).max)
 
 
+# A record file: plain, zstd (r2sim --trace-zstd), or gzip (a dump compressed after the run).
+RECORD_SUFFIXES = (".bin", ".bin.zst", ".bin.gz")
+
+
+def file_forms(raw_dir: Path, name: str) -> list[Path]:
+    """The files of record file `name` that exist, in RECORD_SUFFIXES order."""
+    return [p for p in (raw_dir / f"{name}{s}" for s in RECORD_SUFFIXES) if p.exists()]
+
+
 def file_path(raw_dir: Path, name: str) -> Path | None:
-    """The path of record file `name` (plain or .zst), or None if absent."""
-    for candidate in (raw_dir / f"{name}.bin", raw_dir / f"{name}.bin.zst"):
-        if candidate.exists():
-            return candidate
-    return None
+    """The path of record file `name` (plain, .zst or .gz; the first form that exists), or
+    None if absent."""
+    forms = file_forms(raw_dir, name)
+    return forms[0] if forms else None
+
+
+def record_bytes(raw_dir: Path, name: str) -> tuple[bytes | None, str | None]:
+    """The content of record file `name` (None if absent), and a warning. A file in more than
+    one form: all forms are read; with equal contents the first form's (plain, then .zst,
+    then .gz) and a warning; with different contents a ValueError (which one holds the run
+    is not known)."""
+    forms = file_forms(raw_dir, name)
+    if not forms:
+        return None, None
+    data = read_bytes(forms[0])
+    if len(forms) == 1:
+        return data, None
+    names = ", ".join(p.name for p in forms)
+    if any(read_bytes(p) != data for p in forms[1:]):
+        raise ValueError(f"{raw_dir}: {name} is there in more than one form ({names}) with "
+                         "different contents; keep one of them")
+    return data, (f"{raw_dir}: {name} is there in more than one form ({names}) with equal "
+                  f"content; reading {forms[0].name}")
 
 
 def read_bytes(path: Path) -> bytes:
-    """The content of a record file; a .zst file is one zstd stream."""
+    """The content of a record file; a .zst file is one zstd stream, a .gz file gzip (read
+    through its members); both are decompressed in memory, not on disk."""
+    if path.suffix == ".gz":
+        with gzip.open(path, "rb") as f:
+            return f.read()
     data = path.read_bytes()
     if path.suffix != ".zst":
         return data
