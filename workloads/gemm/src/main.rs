@@ -109,8 +109,8 @@ fn gemm_cta(_: &Args) {
             )
             .chain(kt > 0, kt + 1 < K_TILES);
             // B and C rows are a whole block row long.
-            mm.args.ldb = BN as u32;
-            mm.args.ldc = BN as u32;
+            mm.args.ldb = BN as u16;
+            mm.args.ldc = BN as u16;
             if kt == 0 {
                 let mm = mm.with_deps([key(a, tile), key(b, tile)]);
                 unsafe { insn::invoke(mm.addr()) };
