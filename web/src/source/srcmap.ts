@@ -73,6 +73,9 @@ export interface Item {
   static_pcs_by_call?: { file: number; line: number; pcs: string[] }[]
   /** version 2, a helper or an out-of-line closure: the call instructions that call it */
   call_sites?: CallSite[]
+  /** a Muon task: the fields of its argument block, in block order (the kernel's fields in
+   * `kernels`; a value past the task's args_bytes is null) */
+  kernel_args?: Record<string, Field>
 }
 
 export interface Program {
@@ -93,7 +96,20 @@ export interface SourceMap {
   config: string
   granule?: number
   files: { path: string; text: string }[]
+  /** the Muon kernel registry that the build used (source-map.md "Muon kernels") */
+  kernels?: Kernel[]
   programs: Program[]
+}
+
+/** A Muon kernel of the registry: its id (a task's `kernel` value), name, argument block
+ * (`bytes`, its fields in block order) and the named bits of its field `flags` (bit index). */
+export interface Kernel {
+  id: number
+  name: string
+  summary?: string
+  bytes: number
+  fields: { name: string; type: 'u64' | 'u32' | 'f32'; offset: number; meaning?: string }[]
+  flags?: Record<string, number>
 }
 
 /** The name of a source map file without its gzip suffix (NAME.json.gz, format 1.11), so that
@@ -474,4 +490,39 @@ export function inlinedItemsOf(nodes: Node[]): Map<string, Node[]> {
     out.set(key, [...(out.get(key) ?? []), n])
   }
   return out
+}
+
+/** A per-trip value with each value mapped (null stays null; an affine sequence becomes a
+ * list). */
+export function mapTrips<T, U>(v: Trips<T>, fn: (x: T) => U): Trips<U> {
+  if (v === null) return null
+  if (isAffine(v)) return expandAffine(v).map((x) => fn(x as T))
+  if (Array.isArray(v)) return (v as Trips<T>[]).map((x) => mapTrips(x, fn))
+  return fn(v as T)
+}
+
+/** The kernel of an id (a `kernel` value: a decimal or hex string), or undefined. */
+export function kernelOf(kernels: Kernel[] | undefined, id: string | number | null): Kernel | undefined {
+  if (!kernels || id === null) return undefined
+  const n = typeof id === 'number' ? id : Number(id)
+  return Number.isFinite(n) ? kernels.find((k) => k.id === n) : undefined
+}
+
+/** An f32 field's value (the decimal string of its 32 bits) as a float. */
+export function f32Of(bits: string): string {
+  const dv = new DataView(new ArrayBuffer(4))
+  dv.setUint32(0, Number(bits) >>> 0)
+  const x = dv.getFloat32(0)
+  return Number.isInteger(x) ? x.toFixed(1) : String(Number(x.toPrecision(7)))
+}
+
+/** A flags value with the names of its set bits: "2 = BIAS", "6 = BIAS | RES", an unnamed
+ * set bit "bit N"; 0 alone. */
+export function flagsOf(value: string, names: Record<string, number> | undefined): string {
+  const v = BigInt(value)
+  if (v === 0n) return value
+  const byBit = new Map(Object.entries(names ?? {}).map(([name, bit]) => [bit, name]))
+  const set: string[] = []
+  for (let b = 0; b < 64; b++) if ((v >> BigInt(b)) & 1n) set.push(byBit.get(b) ?? `bit ${b}`)
+  return `${value} = ${set.join(' | ')}`
 }

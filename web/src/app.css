@@ -337,6 +337,10 @@ html, body { overscroll-behavior: none; }
 .rd-frames { font-size: var(--font-size-s); color: var(--color-ink-secondary); margin: var(--space-1) 0; }
 .rd-frame-sep { color: var(--color-ink-muted); }
 .src-from-trace { display: inline-flex; align-items: center; gap: var(--space-2); }
+/* a Muon task's kernel arguments: the field's expression, then its value */
+.rd-kexpr { font-family: var(--font-mono); }
+.rd-karrow { color: var(--color-ink-muted); }
+.rd-kargs-warn { margin-left: var(--space-3); }
 .src-addr-path, .src-addr-rest { color: var(--color-ink-muted); }
 .src-addr-off { color: var(--color-ink); font-weight: 600; }
 .src-unknown { color: var(--color-ink-muted); font-style: italic; }

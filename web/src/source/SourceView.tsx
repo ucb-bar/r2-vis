@@ -359,7 +359,7 @@ export function SourceView({ maps, error, onOpen, trace, store, request }: Props
       {noItem && <div className="source-missing">{noItem}</div>}
       {mode === 'readable' ? (
         <div className="source-readable" ref={scroller}>
-          <Readable program={program} roots={index.roots} lines={tokens[file] ?? []} file={file} deps={deps}
+          <Readable program={program} kernels={map?.kernels} roots={index.roots} lines={tokens[file] ?? []} file={file} deps={deps}
             selected={focusIds.selected} highlight={focusIds.linked}
             isOpen={isOpen} toggle={toggle} onSelect={select} onProducer={onProducer} links={cardLinks} inlined={inlined}
             focus={toFocus} goProgram={goProgram} hover={hover} clear={clear}

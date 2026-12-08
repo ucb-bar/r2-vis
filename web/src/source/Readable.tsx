@@ -11,7 +11,8 @@ import type { MapProgram, Producer, TaskGroup } from './links'
 import { address, code, ranTrips, tokenSpans, tripsButton, tripTable, unknownValue, type Hover } from './parts'
 import type { Token } from './rust'
 import {
-  firstValue, isPerTrip, seenCalls, tripEntries, type DepIndex, type DepLink, type Field, type Node, type Program, type Trips,
+  f32Of, firstValue, flagsOf, isPerTrip, kernelOf, mapTrips, seenCalls, tripEntries, type DepIndex, type DepLink, type Field,
+  type Kernel, type Node, type Program, type Trips,
 } from './srcmap'
 
 /** The color of an op (the timeline's opcode colors, plus join and spawn). */
@@ -91,6 +92,8 @@ export function InlinedMarker({ node, links, onSelect, focus }: { node: Node; li
 
 export interface ReadableProps {
   program: Program
+  /** the map's Muon kernel registry (names of `kernel` values, the fields of kernel_args) */
+  kernels?: Kernel[]
   roots: Node[]
   lines: Token[][]
   file: number
@@ -354,10 +357,14 @@ export function Readable(p: ReadableProps) {
   )
   const cls = (n: Node, base: string) => [base, p.selected.has(n.id) ? 'selected' : '', p.highlight.has(n.id) ? 'linked' : ''].join(' ').trim()
   /** A name = value line of a card, and its trip table when open. */
-  const fieldLines = (out: ReactNode[], name: string, f: Field | null, key: string, body: ReactNode, opts: { isKey?: boolean; strip?: boolean; dim?: boolean } = {}) => {
+  const fieldLines = (out: ReactNode[], name: string, f: Field | null, key: string, body: ReactNode,
+    opts: { isKey?: boolean; strip?: boolean; dim?: boolean; tip?: string } = {}) => {
+    const tip = opts.tip
     out.push(
       <div key={key} className={opts.dim ? 'rd-field dim' : 'rd-field'}>
-        <span className="rd-name">{name}</span><span className="rd-eq">=</span><span className="rd-value">{body}</span>
+        <span className="rd-name" onMouseEnter={tip ? (e) => hover(e, { title: name, sections: [{ kind: 'note', text: tip }] }) : undefined}
+          onMouseLeave={tip ? clear : undefined}>{name}</span>
+        <span className="rd-eq">=</span><span className="rd-value">{body}</span>
       </div>,
     )
     if (f && isPerTrip(f.value) && isOpen(`t:${key}`, false)) out.push(<div key={`${key}-t`} className="rd-field-table">{tableOf(f, !!opts.isKey, opts.strip)}</div>)
@@ -399,6 +406,46 @@ export function Readable(p: ReadableProps) {
     ))
     return block ? <div className="rd-frames">{body}</div> : <span className="rd-frames">{body}</span>
   }
+  /** A Muon task's argument block (kernel_args, source-map.md "Muon kernels"): a fold
+   * "kernel arguments" with the kernel's name, and a warn badge when the descriptor's
+   * args_bytes is not the kernel's bytes; per field its name (the registry's meaning in the
+   * tooltip), expression (dimmed when "(default)") and value: an f32 as a float, `flags`
+   * with the names of its set bits, "—" for a field past args_bytes; an item the dry run did
+   * not reach shows the expressions alone. */
+  const kernelArgs = (fields: ReactNode[], n: Node) => {
+    const it = n.item
+    const entries = Object.entries(it.kernel_args ?? {})
+    if (!entries.length) return
+    const d = it.descriptor
+    const id = d?.args.kernel ? firstValue(d.args.kernel.value) : null
+    const names = new Set(entries.map(([k]) => k))
+    const kernel = kernelOf(p.kernels, id)
+      ?? p.kernels?.find((kk) => kk.fields.length === names.size && kk.fields.every((f) => names.has(f.name)))
+    const ab = d?.args.args_bytes ? firstValue(d.args.args_bytes.value) : null
+    const mismatch = kernel !== undefined && ab !== null && Number(ab) !== kernel.bytes
+    const open = isOpen(`K:${n.id}`, false)
+    fields.push(
+      <div key={`${n.id}|kargs`} className="rd-field">
+        <span className="rd-name"><button className="rd-fold" onClick={(e) => { e.stopPropagation(); toggle(`K:${n.id}`, false) }}>{open ? '▾' : '▸'}</button>kernel arguments</span>
+        <span className="rd-eq" />
+        <span className="rd-value rd-dim">{entries.length}{kernel && <> · {kernel.name}</>}
+          {mismatch && <span className="badge warn rd-kargs-warn">args_bytes {ab}, kernel expects 0x{kernel.bytes.toString(16)}</span>}</span>
+      </div>,
+    )
+    if (!open) return
+    const reached = it.pc !== null
+    for (const [k, f] of entries) {
+      const def = kernel?.fields.find((x) => x.name === k)
+      const shown: Field = def?.type === 'f32' ? { ...f, value: mapTrips(f.value, f32Of) }
+        : k === 'flags' ? { ...f, value: mapTrips(f.value, (v) => flagsOf(v, kernel?.flags)) } : f
+      const empty = tripEntries<string>(f.value).every((e) => e.value === null)
+      const val = empty ? (reached ? <span className="src-unknown">—</span> : null) : value(shown, `t:${n.id}|karg.${k}`)
+      const expr = f.expr === null ? null : <span className={f.expr === '(default)' ? 'rd-kexpr rd-dim' : 'rd-kexpr'}>{code(f.expr)}</span>
+      fieldLines(fields, k, empty ? null : shown, `${n.id}|karg.${k}`, <>{expr}{expr && val !== null && <span className="rd-karrow"> → </span>}{val}</>,
+        { dim: f.expr === '(default)', tip: def ? `${def.type}, offset ${def.offset}${def.meaning ? `: ${def.meaning}` : ''}` : undefined })
+    }
+  }
+
   /** An invoke's card; `grouped`: one of several items of a statement, whose lines are drawn
    * once above the cards (its source toggle then shows the head only). */
   const card = (n: Node, grouped = false) => {
@@ -459,10 +506,18 @@ export function Readable(p: ReadableProps) {
         )
         if (open) {
           for (const [k, f] of args) {
-            fieldLines(fields, k, f, `${n.id}|arg.${k}`, value(f, `t:${n.id}|arg.${k}`), { dim: f.expr === '(default)' })
+            // a Muon task's kernel: its name from the registry ("epilogue (2)"), each trip's
+            const named = k === 'kernel' && p.kernels?.length
+              ? { ...f, value: mapTrips(f.value, (v) => { const kk = kernelOf(p.kernels, v); return kk ? `${kk.name} (${v})` : v }) }
+              : null
+            const summaries = named ? [...new Set(tripEntries<string>(f.value).map((e) => kernelOf(p.kernels, e.value)).filter((kk) => kk !== undefined)
+              .map((kk) => `${kk.name}: ${kk.summary ?? ''}`))].join('\n') : ''
+            fieldLines(fields, k, named ?? f, `${n.id}|arg.${k}`, value(named ?? f, `t:${n.id}|arg.${k}`),
+              { dim: f.expr === '(default)', tip: summaries || undefined })
           }
         }
       }
+      kernelArgs(fields, n)
     }
     // A spawn: the started program's arguments, by field of its args struct.
     const childArgs = Object.entries(it.child_args ?? {})
