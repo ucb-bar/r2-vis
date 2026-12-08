@@ -1,7 +1,7 @@
 // Parts of the Source view's rendering: addresses (path and memory muted, offset
 // emphasized), code (syntax-colored), unknown parts, per-trip values and trip tables.
 import type { ReactNode } from 'react'
-import { count } from '../ui/format'
+import { count, versionText } from '../ui/format'
 import type { TipContent } from '../ui/Tooltip'
 import { tokenizeRust, type Token } from './rust'
 import { isPerTrip, splitAddress, tripEntries, type Field, type Trips } from './srcmap'
@@ -32,8 +32,12 @@ export function valueOf(v: Trips<string> | undefined, idx: number[]): string | n
 
 /** An address text as parts (path and memory muted, offset emphasized); its tooltip names
  * the address or the (self) offset of the trip. Text that is not an address stays text. */
-export function address(f: Field | null, text: string | null, idx: number[] | null, hover: Hover, clear: () => void): ReactNode {
-  if (text === null) return <span className="src-unknown">?</span>
+/** A source map text with its versions ("@v285212688") as epoch and count ("@e17 v16"). */
+export const withVersions = (text: string): string => text.replace(/@v(\d+)/g, (_, v: string) => `@${versionText(Number(v))}`)
+
+export function address(f: Field | null, raw: string | null, idx: number[] | null, hover: Hover, clear: () => void): ReactNode {
+  if (raw === null) return <span className="src-unknown">?</span>
+  const text = withVersions(raw)
   const parts = splitAddress(text)
   if (!parts) return <span>{unknownParts(text)}</span>
   const tipOf = (): TipContent | null => {

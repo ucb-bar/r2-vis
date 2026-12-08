@@ -2,14 +2,14 @@
 // The values are converted to the column types of decode.ts.
 import { parquetRead, type FileMetaData } from 'hyparquet'
 import { readRange, type TraceFile } from '../tracefile'
-import type { Column, Zstd } from './decode'
+import { isUnsigned32, type Column, type Zstd } from './decode'
 
 export async function decodeWithHyparquet(file: TraceFile, meta: FileMetaData, group: number,
   columns: Set<string> | null, zstd: Zstd): Promise<Record<string, Column>> {
   let rowStart = 0
   for (let g = 0; g < group; g++) rowStart += Number(meta.row_groups[g].num_rows)
   const rowEnd = rowStart + Number(meta.row_groups[group].num_rows)
-  const types = new Map(meta.schema.slice(1).map((s) => [s.name, s.type]))
+  const types = new Map(meta.schema.slice(1).map((s) => [s.name, isUnsigned32(s) ? 'UINT32' : s.type]))
   const raw: Record<string, unknown[]> = {}
   const asyncFile = { byteLength: file.size, slice: (a: number, b?: number) => readRange(file, a, b ?? file.size) }
   await parquetRead({
@@ -33,6 +33,11 @@ function convert(values: unknown[], type: string | undefined): Column {
     case 'DOUBLE': {
       const a = new Float64Array(n)
       for (let i = 0; i < n; i++) a[i] = values[i] == null ? NaN : Number(values[i])
+      return a
+    }
+    case 'UINT32': {
+      const a = new Float64Array(n)
+      for (let i = 0; i < n; i++) a[i] = values[i] == null ? NaN : Number(values[i]) >>> 0
       return a
     }
     case 'INT32': {

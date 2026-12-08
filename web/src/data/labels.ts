@@ -2,6 +2,7 @@
 import { isDict, type Column, type DictColumn } from './columns'
 import type { WorkerPool } from './pool'
 import type { Trace } from './trace'
+import { versionText } from '../ui/format'
 
 /** Per trace: the label format without the fields that have one value in every task
  * (views-design 8: `s0` in every name says nothing). The processed data and SQL keep the
@@ -203,6 +204,7 @@ export function taskName(trace: Trace, task: number): string {
     const op = (c.opcode as Int32Array | undefined)?.[task] ?? -1
     return String(trace.dims.opcodes[op]?.name ?? `task ${(c.gid as Int32Array)[task]}`)
   }
-  const version = (c.version as Int32Array | undefined)?.[task] ?? -1
-  return version >= 0 && labelShared(trace, task) ? `${label} v${version}` : label
+  // the version column reads as unsigned (NaN: none), see parquet/decode.ts
+  const version = (c.version as Float64Array | undefined)?.[task] ?? NaN
+  return version === version && labelShared(trace, task) ? `${label} ${versionText(version)}` : label
 }

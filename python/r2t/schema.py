@@ -190,7 +190,8 @@ TABLES: dict[str, tuple[str, dict[str, str]]] = {
         "lane": "lane id: the PE's lane, or the Neutrino lane of nu",
         "opcode": "opcode id",
         "label": "descriptor label (raw 64-bit value); NULL if none",
-        "version": "version of a versioned dst; NULL if unversioned",
+        "version": "version of a versioned dst (uint32 from processed 1.14; raw ABI 4: epoch << 24 | "
+                   "count); NULL if unversioned",
         "untracked": "no task can depend on it; the fence (wait 0) and the return of its "
                      "program wait for it (raw 1.8)",
         "dst_base": "destination range base (global address)",

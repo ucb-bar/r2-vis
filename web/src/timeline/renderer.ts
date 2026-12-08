@@ -9,7 +9,7 @@ import { programSpans, type ProgramSpan } from '../data/programs'
 import { ATTRIBUTION_WORKER, type WorkerPool } from '../data/pool'
 import type { Trace } from '../data/trace'
 import { MAX_SUBROWS } from '../data/derive'
-import { amount as formatAmount, count, cycles, num, pct, rate, relative, short, splitPath } from '../ui/format'
+import { amount as formatAmount, count, cycles, num, pct, rate, relative, short, splitPath, versionText } from '../ui/format'
 import { TIP_ITEMS, tipList, type TipContent, type TipItem, type TipRow, type TipSection } from '../ui/Tooltip'
 import type { BlockSelection } from '../state/blocks'
 import { DEFAULT_PREFS, type ViewPrefs } from '../state/viewprefs'
@@ -915,13 +915,13 @@ export class TimelineRenderer {
     if (bars.length === 0) return
     ctx.font = `${th.fontSizeXs}px ${th.fontSans}`
     ctx.textBaseline = 'middle'
-    const version = this.trace.facts.tasks.cols.version as Int32Array
+    const version = this.trace.facts.tasks.cols.version as Float64Array   // unsigned, NaN: none
     for (const bar of bars) {
       if (bar.h < th.fontSizeXs - 1) continue
       const left = Math.max(bar.x, 0)
       const room = Math.min(bar.x + bar.w, this.plotWidth) - left - 6
       const v = version[bar.task]
-      const vtext = v >= 0 ? `v${v}` : ''
+      const vtext = v === v ? versionText(v) : ''
       const name = room > 40 ? this.taskName(bar.task) : null
       let text = ''
       if (name) {
@@ -2043,7 +2043,7 @@ export class TimelineRenderer {
     const version = num_('version')
     const name = taskName(this.trace, task)
     const sub = [`gid ${num_('gid')}`]
-    if (version !== null && !name.endsWith(` v${version}`)) sub.push(`v${version}`)
+    if (version !== null && !name.endsWith(` ${versionText(version)}`)) sub.push(versionText(version))
     if ((c.untracked as Uint8Array | undefined)?.[task] === 1) sub.push('untracked')
     const src = taskSource(this.trace, task)
     if (src) sub.push(src.name, `pc 0x${src.pc.toString(16)}`)

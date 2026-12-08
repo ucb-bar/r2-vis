@@ -6,7 +6,7 @@
 // build could not know shows the code of its field.
 import type { ReactNode } from 'react'
 import { SOURCE_OP_SLOT } from '../timeline/colors'
-import { count } from '../ui/format'
+import { count, versionText } from '../ui/format'
 import type { MapProgram, Producer, TaskGroup } from './links'
 import { address, code, ranTrips, tokenSpans, tripsButton, tripTable, unknownValue, type Hover } from './parts'
 import type { Token } from './rust'
@@ -470,7 +470,7 @@ export function Readable(p: ReadableProps) {
         const known = isPerTrip(v) ? tripEntries<number>(v).some((e) => e.value !== null) : v !== null
         // An unknown version (a range of another node: its owner assigns it) has no code.
         fieldLines(fields, 'version', null, `${n.id}|version`,
-          known ? <>{isPerTrip(v) ? perTrip(v as unknown as Trips<string>) : String(v)}</> : <span className="src-unknown">?</span>)
+          known ? <>{isPerTrip(v) ? perTrip(mapTrips(v, versionText)) : versionText(v as number)}</> : <span className="src-unknown">?</span>)
       }
       // an item that the dry run never reached and whose build knows nothing of it (version 2:
       // op null): no dst row

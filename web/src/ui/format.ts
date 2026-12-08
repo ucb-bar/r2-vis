@@ -97,6 +97,14 @@ export function clock(epochS: number): string {
   return `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`
 }
 
+/** A version (raw ABI 4: epoch << 24 | count, a uint32): "e17 v16"; epoch 0 as before,
+ * "v16". */
+export function versionText(v: number): string {
+  const epoch = Math.floor(v / 2 ** 24)
+  const n = v % 2 ** 24
+  return epoch > 0 ? `e${epoch} v${n}` : `v${n}`
+}
+
 export function bytes(v: number): string {
   return amount(v, 'B')
 }

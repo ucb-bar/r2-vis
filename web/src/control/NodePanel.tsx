@@ -3,7 +3,7 @@ import { isDict } from '../data/columns'
 import { taskLabel, taskName } from '../data/labels'
 import type { Trace } from '../data/trace'
 import type { ViewStore } from '../state/viewstore'
-import { count, cycles, num, pct, span } from '../ui/format'
+import { count, cycles, num, pct, span, versionText } from '../ui/format'
 import type { ControlIndex } from './index'
 import { TABLES, type ControlData } from './pressure'
 
@@ -60,12 +60,12 @@ export function NodePanel({ trace, store, data, index, node, t, range }: Props) 
             <tbody>
               {limit(0, sb).map((task) => {
                 const deps = index.pendingDeps(task, t)
-                const version = (c.version as Int32Array)[task]
+                const version = (c.version as Float64Array)[task]   // unsigned, NaN: none
                 return (
                   <tr key={task}>
                     <td>{taskCell(task)}</td>
                     <td className="num">{gid[task]}</td>
-                    <td className="num">{version >= 0 ? version : ''}</td>
+                    <td className="num">{version === version ? versionText(version) : ''}</td>
                     <td className="num">{count(t - (c.invoke as Float64Array)[task])}</td>
                     <td className="num">{deps.length}</td>
                     <td className="producers">
@@ -96,13 +96,13 @@ export function NodePanel({ trace, store, data, index, node, t, range }: Props) 
             <thead><tr><th>label</th><th>gid</th><th>version</th><th>state</th><th>since issue</th></tr></thead>
             <tbody>
               {limit(1, ex).map((task) => {
-                const version = (c.version as Int32Array)[task]
+                const version = (c.version as Float64Array)[task]   // unsigned, NaN: none
                 const done = (c.complete as Float64Array)[task] <= t
                 return (
                   <tr key={task}>
                     <td>{taskCell(task)}</td>
                     <td className="num">{gid[task]}</td>
-                    <td className="num">{version >= 0 ? version : ''}</td>
+                    <td className="num">{version === version ? versionText(version) : ''}</td>
                     <td>{done ? 'done' : 'executing'}</td>
                     <td className="num">{count(t - (c.issue as Float64Array)[task])}</td>
                   </tr>
@@ -121,7 +121,7 @@ export function NodePanel({ trace, store, data, index, node, t, range }: Props) 
     const rows = data.entriesAt(node, table, t)
     const base = e.base as Float64Array
     const len = e.len as Float64Array
-    const version = e.version as Int32Array
+    const version = e.version as Float64Array   // unsigned, NaN: none
     const egid = e.gid as Int32Array
     const peer = e.peer as Int32Array
     const flags = e.flags as Int32Array
@@ -133,7 +133,7 @@ export function NodePanel({ trace, store, data, index, node, t, range }: Props) 
           <tbody>
             {limit(table, rows).map((i) => (
               <tr key={i}>
-                <td className="mono">0x{base[i].toString(16)}{version[i] >= 0 ? ` v${version[i]}` : ''}{len[i] > 0 ? ` +${count(len[i])} B` : ''}</td>
+                <td className="mono">0x{base[i].toString(16)}{version[i] === version[i] ? ` ${versionText(version[i])}` : ''}{len[i] > 0 ? ` +${count(len[i])} B` : ''}</td>
                 <td>{egid[i] >= 0 ? taskCell(index.rowOf(egid[i])) : <span className="muted">none</span>}</td>
                 <td>{peer[i] >= 0 ? String(nodes[peer[i]]?.name ?? peer[i]) : ''}</td>
                 <td className="num">{count(t - start[i])}</td>

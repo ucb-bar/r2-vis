@@ -4,6 +4,7 @@
 //
 // Output per physical type, with the null value used:
 //   INT64, DOUBLE -> Float64Array (NaN)    INT32 -> Int32Array (-1)
+//   INT32 unsigned (isUnsigned32) -> Float64Array (NaN): its values >>> 0
 //   FLOAT -> Float32Array (NaN)            BOOLEAN -> Uint8Array (255)
 //   BYTE_ARRAY -> DictColumn {codes (-1), dict}
 // INT64 values are Numbers: exact below 2^53 (times, ids, amounts; not the raw label).
@@ -73,7 +74,7 @@ function decodeColumn(buffer: ArrayBuffer, base: number, chunk: ColumnChunk, el:
   const bytes = new Uint8Array(buffer, start - base, Number(md.total_compressed_size))
   const optional = el.repetition_type === 'OPTIONAL'
   if (el.repetition_type === 'REPEATED') throw new Unsupported('repeated column')
-  const sink = makeSink(md.type, rows)
+  const sink = makeSink(md.type, rows, isUnsigned32(el))
   const r = new ByteReader(bytes)
   let row = 0
   while (row < rows && r.offset < bytes.length) {
@@ -156,10 +157,23 @@ interface Sink {
   result(): Column
 }
 
-function makeSink(type: string, rows: number): Sink {
+/** The columns read as unsigned 32-bit although stored as int32: the version columns of
+ * tasks and entries (int32 up to processed 1.13, uint32 from 1.14; a raw ABI 4 version is
+ * epoch << 24 | count, and an epoch of 128 or more sets bit 31). */
+const UNSIGNED_COLUMNS = new Set(['version'])
+
+/** An INT32 column whose values are unsigned: annotated UINT_32 or INTEGER(32, unsigned), or
+ * in UNSIGNED_COLUMNS. */
+export function isUnsigned32(el: SchemaElement): boolean {
+  if (el.type !== 'INT32') return false
+  const lt = el.logical_type
+  return el.converted_type === 'UINT_32' || (lt?.type === 'INTEGER' && !lt.isSigned) || UNSIGNED_COLUMNS.has(el.name)
+}
+
+function makeSink(type: string, rows: number, unsigned = false): Sink {
   switch (type) {
     case 'INT64': return new Int64Sink(rows)
-    case 'INT32': return new Int32Sink(rows)
+    case 'INT32': return unsigned ? new Uint32Sink(rows) : new Int32Sink(rows)
     case 'FLOAT': return new Float32Sink(rows)
     case 'DOUBLE': return new Float64Sink(rows)
     case 'BOOLEAN': return new BoolSink(rows)
@@ -210,30 +224,53 @@ class Float64Sink implements Sink {
   result(): Column { return this.out }
 }
 
+/** The present values of an INT32 page into `dense`. */
+function int32Values(p: Page, dense: Int32Array, dict: Int32Array | null): void {
+  const r = p.values
+  if (p.encoding === ENC_DELTA) deltaInt32(r, dense)
+  else if (p.encoding === ENC_PLAIN) {
+    for (let i = 0; i < dense.length; i++) dense[i] = r.view.getInt32(r.offset + 4 * i, true)
+  } else if (isDictEncoding(p.encoding)) {
+    const idx = dictIndices(r, p.end, p.present)
+    if (!dict) throw new Unsupported('dictionary page missing')
+    for (let i = 0; i < idx.length; i++) dense[i] = dict[idx[i]]
+  } else throw new Unsupported(`INT32 encoding ${p.encoding}`)
+}
+
+const int32Dictionary = (r: ByteReader, n: number): Int32Array => {
+  const d = new Int32Array(n)
+  for (let i = 0; i < n; i++) d[i] = r.view.getInt32(r.offset + 4 * i, true)
+  return d
+}
+
 class Int32Sink implements Sink {
   out: Int32Array
   dict: Int32Array | null = null
   constructor(rows: number) { this.out = new Int32Array(rows) }
-  dictionary(r: ByteReader, n: number): void {
-    this.dict = new Int32Array(n)
-    for (let i = 0; i < n; i++) this.dict[i] = r.view.getInt32(r.offset + 4 * i, true)
-  }
+  dictionary(r: ByteReader, n: number): void { this.dict = int32Dictionary(r, n) }
   page(p: Page, row: number): void {
     const dense = p.defs ? new Int32Array(p.present) : this.out.subarray(row, row + p.count)
-    const r = p.values
-    if (p.encoding === ENC_DELTA) deltaInt32(r, dense)
-    else if (p.encoding === ENC_PLAIN) {
-      for (let i = 0; i < dense.length; i++) dense[i] = r.view.getInt32(r.offset + 4 * i, true)
-    } else if (isDictEncoding(p.encoding)) {
-      const idx = dictIndices(r, p.end, p.present)
-      const d = this.dict
-      if (!d) throw new Unsupported('dictionary page missing')
-      for (let i = 0; i < idx.length; i++) dense[i] = d[idx[i]]
-    } else throw new Unsupported(`INT32 encoding ${p.encoding}`)
+    int32Values(p, dense, this.dict)
     if (p.defs) {
       const out = this.out
       for (let i = 0, j = 0; i < p.count; i++) out[row + i] = p.defs[i] ? dense[j++] : -1
     }
+  }
+  result(): Column { return this.out }
+}
+
+/** An unsigned INT32 column: Float64Array, NaN for null (no value is a sentinel). */
+class Uint32Sink implements Sink {
+  out: Float64Array
+  dict: Int32Array | null = null
+  constructor(rows: number) { this.out = new Float64Array(rows) }
+  dictionary(r: ByteReader, n: number): void { this.dict = int32Dictionary(r, n) }
+  page(p: Page, row: number): void {
+    const dense = new Int32Array(p.present)
+    int32Values(p, dense, this.dict)
+    const out = this.out
+    if (p.defs) for (let i = 0, j = 0; i < p.count; i++) out[row + i] = p.defs[i] ? dense[j++] >>> 0 : NaN
+    else for (let i = 0; i < p.count; i++) out[row + i] = dense[i] >>> 0
   }
   result(): Column { return this.out }
 }

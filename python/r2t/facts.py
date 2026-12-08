@@ -11,7 +11,7 @@ TASK_TIMES = ("call", "invoke", "ready", "issue", "complete", "retire", "queued"
 
 
 NUMPY_OF = {pa.int8(): np.int8, pa.int32(): np.int32, pa.int64(): np.int64,
-            pa.uint64(): np.uint64}
+            pa.uint32(): np.uint32, pa.uint64(): np.uint64}
 
 
 def masked(values: np.ndarray, mask: np.ndarray, kind: pa.DataType) -> pa.Array:
@@ -72,7 +72,8 @@ def tasks_table(rec: np.ndarray, label_schema: dict, lane_of_node: np.ndarray,
         "label": masked(label, label_null, pa.uint64()),
     }
     cols.update(label_columns(label, label_null, label_schema))
-    cols["version"] = masked(version, version_null, pa.int32())
+    # processed 1.14: uint32 (raw ABI 4: epoch << 24 | count; an epoch of 128 or more sets bit 31)
+    cols["version"] = masked(version, version_null, pa.uint32())
     cols["untracked"] = pa.array(untracked(rec))
     cols["dst_base"] = pa.array(rec["dst_base"], type=pa.uint64())
     cols["dst_len"] = pa.array(rec["dst_len"], type=pa.uint64())
@@ -175,7 +176,7 @@ def entries_table(rec: np.ndarray) -> pa.Table:
         "end": masked(end, end_null, pa.int64()),
         "base": pa.array(rec["base"], type=pa.uint64()),
         "len": pa.array(rec["len"], type=pa.uint64()),
-        "version": masked(version, version_null, pa.int32()),
+        "version": masked(version, version_null, pa.uint32()),   # processed 1.14: uint32
         "gid": masked(gid, gid_null, pa.int32()),
         "peer": masked(peer, peer_null, pa.int32()),
         "flags": pa.array(rec["flags"].astype(np.int8)),
