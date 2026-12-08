@@ -113,7 +113,7 @@ def optional_field(rec: np.ndarray, name: str) -> tuple[np.ndarray, np.ndarray]:
 
 def task_programs(tasks: np.ndarray, programs: np.ndarray) -> pa.Array:
     """The program that made each task (raw 1.10), in gid order: the program with
-    nu = src_nu and start <= call < end (end null: the end of the run); NULL if none. A
+    nu = src_nu and start <= call <= end (end null: the end of the run); NULL if none. A
     Neutrino runs one program at a time. Program ids are the rows of programs_table."""
     tasks = tasks[np.argsort(tasks["gid"], kind="stable")]
     programs = programs[np.lexsort((programs["start"], programs["nu"]))]
@@ -128,8 +128,10 @@ def task_programs(tasks: np.ndarray, programs: np.ndarray) -> pa.Array:
                           src * (1 << 40) + call, side="right") - 1
     found = pos >= 0
     pos = np.where(found, pos, 0)
+    # end inclusive: with zero instruction costs a program's last invokes and its return are
+    # in the same cycle (a node's next start comes at least one cycle after)
     if len(programs):
-        found &= (nu[pos] == src) & (call < end[pos])
+        found &= (nu[pos] == src) & (call <= end[pos])
     return masked(pos, ~found, pa.int32())
 
 
