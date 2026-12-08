@@ -333,6 +333,10 @@ html, body { overscroll-behavior: none; }
 .src-times { color: var(--color-ink-secondary); font-variant-numeric: tabular-nums; }
 .src-op { color: var(--color-ink-on-dark); padding: 0 var(--space-2); border-radius: var(--radius-s); font-size: var(--font-size-xs); font-weight: 600; }
 .src-pe { color: var(--color-ink); font-family: var(--font-mono); }
+/* an invoke or wait made in inlined functions: its frames; an op taken from the placed tasks */
+.rd-frames { font-size: var(--font-size-s); color: var(--color-ink-secondary); margin: var(--space-1) 0; }
+.rd-frame-sep { color: var(--color-ink-muted); }
+.src-from-trace { display: inline-flex; align-items: center; gap: var(--space-2); }
 .src-addr-path, .src-addr-rest { color: var(--color-ink-muted); }
 .src-addr-off { color: var(--color-ink); font-weight: 600; }
 .src-unknown { color: var(--color-ink-muted); font-style: italic; }
@@ -481,7 +485,7 @@ pre.log { flex: 0 0 auto; max-height: 40vh; max-width: 100%; overflow: auto; mar
 .rd-group-n { margin-left: var(--space-2); }
 .rd-group-region { color: var(--color-ink-secondary); }
 .rd-wait-row .rd-group-rows { flex-basis: 100%; }
-.rd-code-line.marked { background: var(--color-accent-area); }
+.rd-code-line.marked, .src-line.marked { background: var(--color-accent-area); }
 .src-args-from { font-size: var(--font-size-xs); }
 .rd-code-line.selected { background: var(--color-select-area); box-shadow: inset 3px 0 0 var(--color-select); }
 .focus-bar { position: relative; display: flex; align-items: center; gap: var(--space-2); margin-left: var(--space-5); min-width: 0; }

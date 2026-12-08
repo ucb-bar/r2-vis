@@ -17,9 +17,9 @@ import { AreaContext, useAreaState } from '../ui/area'
 import { Tooltip, tipPlace, type TipContent } from '../ui/Tooltip'
 import { itemPcs, linkFor, programIndex, taskSource, type LoadedMap, type MapProgram, type Producer } from './links'
 import { tokenSpans } from './parts'
-import { CallMarker, opColor, Readable, regionKey, type CardLinks } from './Readable'
+import { InlinedMarker, opColor, Readable, regionKey, type CardLinks } from './Readable'
 import { tokenizeRust, type Token } from './rust'
-import { DepIndex, innermostAt, type Node, type SourceMap } from './srcmap'
+import { DepIndex, inlinedItemsOf, innermostAt, programFiles, type Node, type SourceMap } from './srcmap'
 
 interface Props {
   maps: LoadedMap[]
@@ -71,18 +71,50 @@ export function SourceView({ maps, error, onOpen, trace, store, request }: Props
   const pkey = entry ? `${entry.m.name}/${entry.p.program}` : ''
   const index = useMemo(() => (program ? programIndex(program) : null), [program])
   const deps = useMemo(() => (index ? new DepIndex(index.all, map?.granule) : null), [index, map])
+  // the items made in inlined functions, by the line of their marker (with or without a trace)
+  const inlinedMap = useMemo(() => (index ? inlinedItemsOf(index.all) : new Map<string, Node[]>()), [index])
+  const inlined = (f: number, l: number) => inlinedMap.get(`${f}:${l}`) ?? []
   const tokens = useMemo(() => (map ? tokensOf(map) : []), [map])
-  const file = entry ? files[pkey] ?? program?.items[0]?.file ?? 0 : 0
+  // the files that the program uses (the file selector lists only these); a stored file that
+  // it does not use gives way to the file of its first item
+  const usedFiles = useMemo(() => (program && map ? programFiles(program, map.files.length) : []), [program, map])
+  const stored = entry ? files[pkey] : undefined
+  const file = entry ? (stored !== undefined && usedFiles.includes(stored) ? stored : program?.items[0]?.file ?? 0) : 0
   const selectedId = sel.get(pkey) ?? null
   const selected = selectedId ? index?.byId.get(selectedId) ?? null : null
   const link = useMemo(() => (trace ? linkFor(trace, maps) : null), [trace, maps])
   const mp: MapProgram | null = entry ? { mi: entry.mi, pi: entry.pi } : null
   const status = link && mp ? link.statusOf(mp) : null
   const linked = status === 'match' || status === 'unverified'
-  const cardLinks = useMemo<CardLinks | null>(() => (link && mp && linked
-    ? { tasks: (n) => link.tasksOf(mp, n), producers: (n, k) => link.producersOf(mp, n, k), groups: (n) => link.groupsOf(mp, n),
-        viaCall: (n) => link.tasksViaCall(n), callee: (n) => link.callee(mp, n), region: (l) => link.regionAt(mp, l),
-        inlinedCalls: link.inlinedCalls(mp) } : null), [link, mp?.mi, mp?.pi, linked])
+  const cardLinks = useMemo<CardLinks | null>(() => {
+    if (!link || !mp || !linked || !trace) return null
+    // an invoke's tasks by op and PE kind (the PE's name without its index: atlas, muon)
+    const ops = new Map<Node, { op: string; pe: string; tasks: number }[]>()
+    const opsOf = (n: Node) => {
+      let out = ops.get(n)
+      if (!out) {
+        const c = trace.facts.tasks.cols
+        const opcode = c.opcode as Int32Array
+        const pe = c.pe as Int32Array | undefined
+        const by = new Map<string, { op: string; pe: string; tasks: number }>()
+        for (const t of link.tasksOf(mp, n)) {
+          const op = String(trace.dims.opcodes[opcode[t]]?.name ?? `opcode ${opcode[t]}`)
+          const path = pe && pe[t] >= 0 ? String(trace.dims.pes[pe[t]]?.path ?? '') : ''
+          const kind = path.slice(path.lastIndexOf('.') + 1).replace(/\d+$/, '')
+          const key = `${op}|${kind}`
+          const e = by.get(key) ?? { op, pe: kind, tasks: 0 }
+          e.tasks++
+          by.set(key, e)
+        }
+        out = [...by.values()].sort((a, b) => b.tasks - a.tasks)
+        ops.set(n, out)
+      }
+      return out
+    }
+    const programRan = index?.all.some((n) => link.tasksOf(mp, n).length > 0) ?? false
+    return { tasks: (n) => link.tasksOf(mp, n), producers: (n, k) => link.producersOf(mp, n, k), groups: (n) => link.groupsOf(mp, n),
+      viaCall: (n) => link.tasksViaCall(n), callee: (n) => link.callee(mp, n), region: (l) => link.regionAt(mp, l), opsOf, programRan }
+  }, [link, mp?.mi, mp?.pi, linked, trace, index])
 
   const hover = (e: React.MouseEvent, content: TipContent | null) => {
     const r = host.current?.getBoundingClientRect()
@@ -151,15 +183,23 @@ export function SourceView({ maps, error, onOpen, trace, store, request }: Props
     return { selected: fixed ? ids : new Set<string>(), linked: fixed ? new Set<string>() : ids }
   }, [focus, entry?.m.name, entry?.p.program])
   /** Shows a line of the file shown: the regions around it open, the line marked. */
-  const goLine = (line: number) => {
+  const goLine = (line: number, f = file) => {
     if (!index) return
-    const inner = innermostAt(index.all, file, line)
+    const inner = innermostAt(index.all, f, line)
     const flip: string[] = []
     for (let a: Node | null = inner; a; a = a.parent) {
       const k2 = `${pkey}#${regionKey(a)}`
       if (a.item.kind === 'region' && active(a) === toggled.has(k2)) flip.push(k2)
     }
     if (flip.length) setToggledList((l) => [...l.filter((x) => !flip.includes(x)), ...flip.filter((x) => !l.includes(x))])
+    setMarkLine({ key: pkey, line, seq: (markLine?.seq ?? 0) + 1 })
+  }
+  /** A line of a file of the map (an inlined frame): the file shown; in Readable mode when an
+   * item of the program covers the line, else in Source mode (the whole file). */
+  const goFrame = (f: number, line: number) => {
+    setFiles((x) => ({ ...x, [pkey]: f }))
+    if (mode === 'readable' && index && innermostAt(index.all, f, line)) return goLine(line, f)
+    setMode('source')
     setMarkLine({ key: pkey, line, seq: (markLine?.seq ?? 0) + 1 })
   }
   /** The start that gave the shown program its argument values: the spawn at args_from's pc
@@ -231,8 +271,8 @@ export function SourceView({ maps, error, onOpen, trace, store, request }: Props
   }, [selectedId, pkey, mode])
   useEffect(() => {
     if (!markLine || markLine.key !== pkey) return
-    scroller.current?.querySelector<HTMLElement>(`.rd-row[data-line="${markLine.line}"]`)?.scrollIntoView({ block: 'center' })
-  }, [markLine, pkey])
+    scroller.current?.querySelector<HTMLElement>(`[data-line="${markLine.line}"]`)?.scrollIntoView({ block: 'center' })
+  }, [markLine, pkey, mode, file])
   useEffect(() => {
     const el = scroller.current
     if (!el || !area) return
@@ -287,9 +327,9 @@ export function SourceView({ maps, error, onOpen, trace, store, request }: Props
               onClick={() => setMode(m)}>{m === 'readable' ? 'Readable' : 'Source'}</button>
           ))}
         </div>
-        {map.files.length > 1 && (
+        {usedFiles.length > 1 && (
           <select className="source-file" aria-label="file" value={file} onChange={(e) => setFiles((f) => ({ ...f, [pkey]: Number(e.target.value) }))}>
-            {map.files.map((f, k) => <option key={f.path} value={k}>{f.path}</option>)}
+            {usedFiles.map((k) => <option key={map.files[k].path} value={k}>{map.files[k].path}</option>)}
           </select>
         )}
         <span className="badge">{program.node}</span>
@@ -321,14 +361,15 @@ export function SourceView({ maps, error, onOpen, trace, store, request }: Props
         <div className="source-readable" ref={scroller}>
           <Readable program={program} roots={index.roots} lines={tokens[file] ?? []} file={file} deps={deps}
             selected={focusIds.selected} highlight={focusIds.linked}
-            isOpen={isOpen} toggle={toggle} onSelect={select} onProducer={onProducer} links={cardLinks}
+            isOpen={isOpen} toggle={toggle} onSelect={select} onProducer={onProducer} links={cardLinks} inlined={inlined}
             focus={toFocus} goProgram={goProgram} hover={hover} clear={clear}
-            goLine={goLine} markLine={markLine?.key === pkey ? markLine.line : null} />
+            goLine={goLine} goFrame={goFrame} markLine={markLine?.key === pkey ? markLine.line : null} />
         </div>
       ) : (
         <SourcePane scroller={scroller} tokens={tokens} index={index.all} file={file} selected={selected}
-          extra={(l) => cardLinks?.inlinedCalls.get(l)?.filter((c) => c.item.inlined?.[c.item.inlined.length - 1]?.file === file)
-            .map((c) => <CallMarker key={c.id} call={c} links={cardLinks} onSelect={(n) => select(n)} focus={toFocus} />)}
+          markLine={markLine?.key === pkey ? markLine.line : null}
+          extra={(l) => inlined(file, l)
+            .map((c) => <InlinedMarker key={c.id} node={c} links={cardLinks} onSelect={(n) => select(n)} focus={toFocus} />)}
           onLine={(line) => select(innermostAt(index.all, file, line))} />
       )}
       {tip && <Tooltip tip={tip.content} style={tipPlace(tip, host.current)} />}
@@ -359,12 +400,14 @@ interface PaneProps {
   index: Node[]
   file: number
   selected: Node | null
+  /** the line marked by a frame link */
+  markLine: number | null
   onLine: (line: number) => void
 }
 
 /** The plain file (Source mode): line numbers, syntax colors, a mark per invoke line (by
  * op), the selected item's lines highlighted and scrolled into view. */
-function SourcePane({ scroller, tokens, index, file, selected, onLine, extra }: PaneProps) {
+function SourcePane({ scroller, tokens, index, file, selected, markLine, onLine, extra }: PaneProps) {
   const lines = tokens[file] ?? []
   // per line: the op of the first invoke that covers it
   const marks = useMemo(() => {
@@ -391,7 +434,7 @@ function SourcePane({ scroller, tokens, index, file, selected, onLine, extra }: 
           const op = marks.get(line)
           const inSel = sel !== null && line >= sel[0] && line <= sel[1]
           return (
-            <div key={k} data-line={line} className={inSel ? 'src-line selected' : 'src-line'} onClick={() => onLine(line)}>
+            <div key={k} data-line={line} className={['src-line', inSel ? 'selected' : '', markLine === line ? 'marked' : ''].join(' ').trim()} onClick={() => onLine(line)}>
               <span className="src-mark" style={op !== undefined ? { background: opColor(op) } : undefined} />
               <span className="src-ln">{line}</span>
               <code>{tokenSpans(toks)}</code>{extra?.(line)}

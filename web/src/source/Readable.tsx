@@ -30,10 +30,12 @@ export interface CardLinks {
   /** a call item: the tasks that came through it, and the helper or closure it calls */
   viaCall: (n: Node) => number[]
   callee: (n: Node) => Node | null
-  /** the region around a line (its marker text), and the calls made in inlined functions by
-   * the line of the call in the innermost one */
+  /** the region around a line (its marker text) */
   region: (line: number) => string | null
-  inlinedCalls: Map<number, Node[]>
+  /** an invoke's tasks by op and PE kind (the op of an item the build did not reach) */
+  opsOf: (n: Node) => { op: string; pe: string; tasks: number }[]
+  /** the program has tasks in the trace (it ran) */
+  programRan: boolean
 }
 
 /** "1 task", "12k tasks". */
@@ -64,6 +66,29 @@ export function CallMarker({ call, links, onSelect, focus }: { call: Node; links
   )
 }
 
+/** An invoke or wait item made in inlined functions, at its line there: what it is, the
+ * innermost function and line, and its tasks; a click selects its card. */
+export function ItemMarker({ node, links, onSelect, focus }: { node: Node; links: CardLinks | null; onSelect: (n: Node) => void;
+  focus: (target: { node: Node }, additive: boolean) => void }) {
+  const tasks = links?.tasks(node) ?? []
+  const op = node.item.op ?? (links?.opsOf(node).map((o) => o.op).join(', ') || 'op unknown')
+  const what = node.item.kind === 'wait' ? 'wait' : `invoke ${op}`
+  return (
+    <span className="rd-call-marker" data-id={node.id}>
+      <button className="link" onClick={(e) => { e.stopPropagation(); onSelect(node) }}>→ {what} · line {node.item.lines[0]}</button>
+      {tasks.length > 0 && <button className="link src-tasks" onClick={(e) => { e.stopPropagation(); focus({ node }, e.shiftKey) }}>{tasksLabel(tasks.length)}</button>}
+    </span>
+  )
+}
+
+/** The marker of an item made in inlined functions: a call's, else an invoke's or a wait's. */
+export function InlinedMarker({ node, links, onSelect, focus }: { node: Node; links: CardLinks | null; onSelect: (n: Node) => void;
+  focus: (target: { node: Node } | { tasks: number[] }, additive: boolean) => void }) {
+  return node.item.kind === 'call'
+    ? <CallMarker call={node} links={links} onSelect={onSelect} focus={focus} />
+    : <ItemMarker node={node} links={links} onSelect={onSelect} focus={focus} />
+}
+
 export interface ReadableProps {
   program: Program
   roots: Node[]
@@ -80,12 +105,17 @@ export interface ReadableProps {
   /** a producer's card (in this program or another) */
   onProducer: (p: Producer) => void
   links: CardLinks | null
+  /** the calls, invokes and waits made in inlined functions at a line of a file (their
+   * markers; srcmap.ts inlinedItemsOf) */
+  inlined: (file: number, line: number) => Node[]
   /** an item into the focus (`mp`: of another program), or tasks without an item;
    * `additive` adds or removes it */
   focus: (target: { node: Node; mp?: MapProgram } | { tasks: number[] }, additive: boolean) => void
   goProgram: (name: string) => void
   /** shows a line of the file (its regions opened) and marks it */
   goLine: (line: number) => void
+  /** shows a line of a file of the map (an inlined frame of an item) and marks it */
+  goFrame: (file: number, line: number) => void
   /** the line marked by goLine */
   markLine: number | null
   hover: Hover
@@ -110,8 +140,14 @@ export function Readable(p: ReadableProps) {
   // Open regions around the rows: their content is indented under the fold row.
   let nest = 0
   const NEST_CH = 2
+  // A line drawn twice (a code line of two containers) gets a key of its own: with equal keys,
+  // React keeps rows of the program shown before.
+  const keys = new Map<string, number>()
   const row = (key: string, line: number | null, body: ReactNode, cls = '', indent = 0, extra?: Partial<React.HTMLAttributes<HTMLDivElement>>) => {
     const pad = indent + nest * NEST_CH
+    const seen = keys.get(key) ?? 0
+    keys.set(key, seen + 1)
+    if (seen) key = `${key}#${seen}`
     rows.push(
       <div key={key} className={`rd-row ${cls}`.trim()} data-line={line ?? undefined} {...extra}>
         <span className="rd-ln">{line ?? ''}</span>
@@ -136,9 +172,10 @@ export function Readable(p: ReadableProps) {
   /** "27 calls: 1, 5, 9, … 105": the first few calls and the last. */
   const callIndices = (calls: number[]) => (calls.length > 4 ? `${calls.slice(0, 3).join(', ')}, … ${calls[calls.length - 1]}` : calls.join(', '))
   const callsLabel = (calls: number[]) => `${count(calls.length)} ${calls.length === 1 ? 'call' : 'calls'}`
-  // the calls made at a line of an inlined function (its source shows the call there)
-  const inlinedAt = (l: number) => p.links?.inlinedCalls.get(l)?.filter((c) => c.item.inlined?.[c.item.inlined.length - 1]?.file === file)
-    .map((c) => <CallMarker key={`i${c.id}`} call={c} links={p.links} onSelect={p.onSelect} focus={p.focus} />)
+  // the calls, invokes and waits made at a line of an inlined function (its source shows
+  // the statement there)
+  const inlinedAt = (l: number) => p.inlined(file, l)
+    .map((c) => <InlinedMarker key={`i${c.id}`} node={c} links={p.links} onSelect={p.onSelect} focus={p.focus} />)
   const codeLine = (l: number, badges?: ReactNode, selected?: Node, calls?: ReactNode) =>
     row(`l${l}`, l, <>
       <code className="rd-src">{tokenSpans(text(l) ?? [])}</code>{badges}{inlinedAt(l)}
@@ -245,7 +282,21 @@ export function Readable(p: ReadableProps) {
     const out: ReactNode[] = []
     if (it.untracked) out.push(<span key="u" className="badge">untracked</span>)
     if (it.uncertain) out.push(<span key="c" className="badge warn">uncertain</span>)
-    if ((it.kind === 'invoke' || it.kind === 'wait') && it.pc === null) out.push(<span key="n" className="badge muted">not reached</span>)
+    // Not reached by the dry run (pc null) and no task placed on it: "not reached" for an
+    // invoke of a program that ran (its tasks are in the trace, this invoke's are not); else
+    // (a wait: the trace has nothing that ties a wait to its item; no trace) the dry run
+    // alone says nothing of it.
+    if ((it.kind === 'invoke' || it.kind === 'wait') && it.pc === null && !p.links?.tasks(n).length) {
+      if (it.kind === 'invoke' && p.links?.programRan) out.push(<span key="n" className="badge muted">not reached</span>)
+      else {
+        out.push(
+          <span key="n" className="badge muted" onMouseLeave={clear}
+            onMouseEnter={(e) => hover(e, { title: 'not in dry run', sections: [{ kind: 'note', text: "the build's dry run did not reach this item; values unknown" }] })}>
+            not in dry run
+          </span>,
+        )
+      }
+    }
     return out
   }
   /** The groups of an item's tasks (by call line, by the statement that spawned their
@@ -317,7 +368,40 @@ export function Readable(p: ReadableProps) {
   const opChip = (op: string | null | undefined): ReactNode => (op
     ? <span className="src-op" style={{ background: opColor(op) }}>{op}</span>
     : <span className="badge muted">op unknown</span>)
-  const card = (n: Node) => {
+  /** An invoke's op; when the build did not reach it (op null) but tasks are placed on it,
+   * their ops and PE kinds (with task counts when there is more than one), marked "from
+   * trace". */
+  const opHead = (n: Node): ReactNode => {
+    if (n.item.op || !p.links) return opChip(n.item.op)
+    const ops = p.links.opsOf(n)
+    if (!ops.length) return opChip(null)
+    return (
+      <>
+        {ops.map((o) => (
+          <span key={`${o.op}|${o.pe}`} className="src-from-trace">
+            {opChip(o.op)}<span className="src-pe">{o.pe}</span>{ops.length > 1 && <span className="src-times">{count(o.tasks)}</span>}
+          </span>
+        ))}
+        <span className="badge muted" onMouseEnter={(e) => hover(e, { title: 'from trace', sections: [{ kind: 'note', text: 'the build did not reach this invoke; op from the placed tasks' }] })}
+          onMouseLeave={clear}>from trace</span>
+      </>
+    )
+  }
+  /** The inlined frames of an invoke or wait, outermost first: "cta 303 › Sm::matmul 383";
+   * a frame opens its file at its line. */
+  const frameChain = (n: Node, block: boolean): ReactNode => {
+    const frames = n.item.inlined
+    if (!frames?.length || (n.item.kind !== 'invoke' && n.item.kind !== 'wait')) return null
+    const body = frames.map((f, k) => (
+      <span key={k}>{k > 0 && <span className="rd-frame-sep"> › </span>}
+        <button className="link" onClick={(e) => { e.stopPropagation(); p.goFrame(f.file, f.line) }}>{f.function} {f.line}</button>
+      </span>
+    ))
+    return block ? <div className="rd-frames">{body}</div> : <span className="rd-frames">{body}</span>
+  }
+  /** An invoke's card; `grouped`: one of several items of a statement, whose lines are drawn
+   * once above the cards (its source toggle then shows the head only). */
+  const card = (n: Node, grouped = false) => {
     const it = n.item
     levels = n.levels
     current = n
@@ -325,9 +409,9 @@ export function Readable(p: ReadableProps) {
     const raw = isOpen(`c:${n.id}`, false)
     const indent = indentOf(a)
     if (raw) {
-      row(`c${n.id}h`, null, <span className="rd-raw-head">{sourceToggle(n, true)}{opChip(it.op)}</span>, cls(n, 'rd-raw'), indent,
+      row(`c${n.id}h`, null, <span className="rd-raw-head">{sourceToggle(n, true)}{opHead(n)}</span>, cls(n, 'rd-raw'), indent,
         { 'data-id': n.id, onClick: (e: React.MouseEvent) => p.onSelect(n, e) } as never)
-      for (let l = a; l <= b; l++) codeLine(l)
+      if (!grouped) for (let l = a; l <= b; l++) codeLine(l)
       return
     }
     const d = it.descriptor
@@ -369,7 +453,7 @@ export function Readable(p: ReadableProps) {
         const open = isOpen(`a:${n.id}`, false)
         fields.push(
           <div key={`${n.id}|args`} className="rd-field">
-            <span className="rd-name"><button className="rd-fold" onClick={(e) => { e.stopPropagation(); toggle(`a:${n.id}`, false) }}>{open ? '▾' : '▸'}</button>args</span>
+            <span className="rd-name"><button className="rd-fold" onClick={(e) => { e.stopPropagation(); toggle(`a:${n.id}`, false) }}>{open ? '▾' : '▸'}</button>descriptor arguments</span>
             <span className="rd-eq" /><span className="rd-value rd-dim">{args.length}</span>
           </div>,
         )
@@ -387,7 +471,7 @@ export function Readable(p: ReadableProps) {
       fields.push(
         <div key={`${n.id}|child`} className="rd-field">
           <span className="rd-name"><button className="rd-fold" onClick={(e) => { e.stopPropagation(); toggle(`g:${n.id}`, false) }}>{open ? '▾' : '▸'}</button>
-            args of {it.program ?? 'the program'}</span>
+            child arguments ({it.program ?? 'the program'})</span>
           <span className="rd-eq" /><span className="rd-value rd-dim">{childArgs.length}</span>
         </div>,
       )
@@ -396,7 +480,7 @@ export function Readable(p: ReadableProps) {
     row(`c${n.id}`, a, (
       <div className={cls(n, 'rd-card')} data-id={n.id} onClick={(e) => p.onSelect(n, e)}>
         <div className="rd-card-head">
-          {opChip(it.op)}
+          {opHead(n)}
           {it.pe !== null && it.pe !== undefined && <span className="src-pe">{perTrip(it.pe)}</span>}
           {badges(n)}
           {taskCount(n)}
@@ -405,13 +489,14 @@ export function Readable(p: ReadableProps) {
           <span className="spacer" />
           {sourceToggle(n, false)}
         </div>
+        {frameChain(n, true)}
         {groupRows(n)}
         {fields.length > 0 && <div className="rd-fields">{fields}</div>}
       </div>
     ), '', indent)
   }
 
-  const wait = (n: Node) => {
+  const wait = (n: Node, grouped = false) => {
     const it = n.item
     const [a, b] = it.lines
     const raw = isOpen(`c:${n.id}`, false)
@@ -419,7 +504,7 @@ export function Readable(p: ReadableProps) {
     if (raw) {
       row(`w${n.id}h`, null, <span className="rd-raw-head">{sourceToggle(n, true)}<span className="rd-wait">wait</span></span>, cls(n, 'rd-raw'), indent,
         { 'data-id': n.id, onClick: (e: React.MouseEvent) => p.onSelect(n, e) } as never)
-      for (let l = a; l <= b; l++) codeLine(l)
+      if (!grouped) for (let l = a; l <= b; l++) codeLine(l)
       return
     }
     levels = n.levels
@@ -434,6 +519,7 @@ export function Readable(p: ReadableProps) {
         {k && !fence && firstStatic(k)}
         {badges(n)}
         {taskCount(n)}
+        {frameChain(n, false)}
         <span className="spacer" />
         {sourceToggle(n, false)}
         {table && <div className="rd-field-table">{tableOf(k, true)}</div>}
@@ -452,8 +538,27 @@ export function Readable(p: ReadableProps) {
     for (let l = a; l <= end; l++) codeLine(l, undefined, undefined, l === a ? markers : undefined)
   }
 
+  /** Several calls, invokes and waits of one statement (overlapping lines), with at least one
+   * call: its lines once,
+   * from the first line to the last end line, the call markers on the first line (as
+   * callRow), then the invoke and wait cards in item order. */
+  const statement = (group: Node[], order: Map<Node, number>) => {
+    const items = [...group].sort((x, y) => (order.get(x) ?? 0) - (order.get(y) ?? 0))
+    const [a] = group[0].item.lines
+    const end = Math.max(...group.map((g) => g.item.lines[1]))
+    const markers = items.filter((g) => g.item.kind === 'call')
+      .map((c) => <CallMarker key={c.id} call={c} links={p.links} onSelect={p.onSelect} focus={p.focus} />)
+    for (let l = a; l <= end; l++) codeLine(l, undefined, undefined, l === a && markers.length ? markers : undefined)
+    for (const g of items) {
+      if (g.item.kind === 'invoke') card(g, true)
+      else if (g.item.kind === 'wait') wait(g, true)
+    }
+  }
+  const leaf = (g: Node) => g.item.kind === 'call' || g.item.kind === 'invoke' || g.item.kind === 'wait'
+
   /** The lines a..b of a container: its children in place of their lines, other lines as code. */
   const range = (children: Node[], a: number, b: number) => {
+    const order = new Map(children.map((c, k) => [c, k]))
     const kids = children.filter((c) => c.item.file === file).sort((x, y) => x.item.lines[0] - y.item.lines[0])
     let l = a
     for (let i = 0; i < kids.length;) {
@@ -462,7 +567,10 @@ export function Readable(p: ReadableProps) {
       let j = i + 1
       while (j < kids.length && kids[j].item.lines[0] <= end) { group.push(kids[j]); end = Math.max(end, kids[j].item.lines[1]); j++ }
       for (; l < group[0].item.lines[0] && l <= b; l++) codeLine(l)
-      if (group.every((g) => g.item.kind === 'call')) callRow(group)
+      // a statement with calls among its items (its lines drawn once); invokes and waits
+      // alone draw no lines (their cards only), as before
+      if (group.length > 1 && group.every(leaf) && group.some((g) => g.item.kind === 'call')) statement(group, order)
+      else if (group.every((g) => g.item.kind === 'call')) callRow(group)
       else group.forEach(item)
       l = Math.max(l, end + 1)
       i = j

@@ -421,3 +421,57 @@ export function programIndex(p: Program): ReturnType<typeof indexProgram> {
   if (!ix) { ix = indexProgram(p); indexes.set(p, ix) }
   return ix
 }
+
+/** The files that a program uses, in the map's file order: the files of its items and of
+ * their inlined frames, from the program function through the helpers and closures that
+ * it calls (transitively, as placement.ts finds them), and of the call sites of those
+ * helpers. Roots that are not helper functions (a version 1 map) always count. */
+export function programFiles(p: Program, nfiles: number): number[] {
+  const ix = programIndex(p)
+  const helpers = new Map<string, Node>()
+  ix.roots.forEach((r, i) => { if (i > 0 && r.item.kind === 'function') helpers.set(r.item.name ?? '', r) })
+  const closures = new Map<string, Node>()
+  for (const n of ix.all) if (n.item.kind === 'closure') closures.set(n.item.lines.join(','), n)
+  const used = new Set<number>()
+  const seen = new Set<Node>()
+  const visit = (n: Node) => {
+    if (seen.has(n)) return
+    seen.add(n)
+    used.add(n.item.file)
+    n.item.inlined?.forEach((f) => used.add(f.file))
+    n.item.call_sites?.forEach((c) => used.add(c.file))
+    if (n.item.kind === 'call') {
+      const callee = n.item.function !== undefined ? helpers.get(n.item.function) : n.item.closure ? closures.get(n.item.closure.join(',')) : undefined
+      if (callee) visit(callee)
+    }
+    n.children.forEach(visit)
+  }
+  ix.roots.forEach((r, i) => { if (i === 0 || r.item.kind !== 'function') visit(r) })
+  return [...used].filter((f) => Number.isInteger(f) && f >= 0 && f < nfiles).sort((a, b) => a - b)
+}
+
+/** The inlined frame at which a view marks an item made in inlined functions: a call, at its
+ * innermost frame (where its source shows the call); an invoke or a wait, at its innermost
+ * frame in the file of its statement (the innermost of all ends in the same task helpers for
+ * every invoke); none when no frame is in that file. */
+export function markerFrame(n: Node): { function: string; file: number; line: number } | undefined {
+  const frames = n.item.inlined
+  if (!frames?.length) return undefined
+  if (n.item.kind === 'call') return frames[frames.length - 1]
+  if (n.item.kind !== 'invoke' && n.item.kind !== 'wait') return undefined
+  for (let k = frames.length - 1; k >= 0; k--) if (frames[k].file === n.item.file) return frames[k]
+  return undefined
+}
+
+/** The call, invoke and wait items made in inlined functions, by the file and line of their
+ * marker frame (markerFrame): "FILE:LINE". */
+export function inlinedItemsOf(nodes: Node[]): Map<string, Node[]> {
+  const out = new Map<string, Node[]>()
+  for (const n of nodes) {
+    const f = markerFrame(n)
+    if (!f) continue
+    const key = `${f.file}:${f.line}`
+    out.set(key, [...(out.get(key) ?? []), n])
+  }
+  return out
+}

@@ -351,18 +351,6 @@ export class SourceLink {
 
   private readonly fileRegions = new Map<string, (string | null)[]>()
 
-  /** The call items of a map program made in inlined functions, by the line of the call in
-   * the innermost of them (where its source shows the call). */
-  inlinedCalls(mp: MapProgram): Map<number, Node[]> {
-    const out = new Map<number, Node[]>()
-    for (const n of programIndex(this.maps[mp.mi].map.programs[mp.pi]).all) {
-      const f = n.item.inlined?.[n.item.inlined.length - 1]
-      if (n.item.kind !== 'call' || !f) continue
-      out.set(f.line, [...(out.get(f.line) ?? []), n])
-    }
-    return out
-  }
-
   private readonly callGroups = new Map<Node, TaskGroup[]>()
   private readonly startGroups = new Map<Node, TaskGroup[]>()
 
