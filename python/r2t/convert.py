@@ -133,6 +133,9 @@ def convert(raw_dir: Path, out: Path, stats: dict | None,
     errors = checks.run(dump, gids, ch, stats)
     for w in dump.warnings:
         print(f"warning: {w}", file=sys.stderr)
+    if tuple(dump.manifest.get("version", (1, 0))) >= (1, 10) and not dump.keeps_programs:
+        print(f"note: {raw_dir}: no program records (filters); program and image checks skipped",
+              file=sys.stderr)
     for name, nbytes in dump.dropped_bytes.items():
         print(f"warning: {name}: dropped a partial last record of {nbytes} bytes",
               file=sys.stderr)

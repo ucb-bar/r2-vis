@@ -30,7 +30,9 @@ def run(dump: RawDump, gids: np.ndarray, ch: Charges, stats: dict | None) -> lis
     errors += check_untracked(dump)
     if tuple(m.get("version", (1, 0))) >= (1, 9):
         errors += check_dst_granules(dump)
-    if tuple(m.get("version", (1, 0))) >= (1, 10):
+    # the image checks need the program records (a dump that does not keep them: skipped,
+    # convert prints a note)
+    if tuple(m.get("version", (1, 0))) >= (1, 10) and dump.keeps_programs:
         errors += check_images(dump)
     if tuple(m.get("version", (1, 0))) >= (1, 11):
         errors += check_call_paths(dump)
@@ -154,7 +156,8 @@ def task_images(dump: RawDump) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.n
 def check_call_paths(dump: RawDump) -> list[str]:
     """Raw 1.11: call_paths is a list of non-empty lists of offsets; a task with a
     call_path has a pc, its call_path is an index of call_paths, and every offset of that
-    path is inside the image of the task's program (raw 1.12: in [base, base + bytes))."""
+    path is inside the image of the task's program (raw 1.12: in [base, base + bytes); only
+    when the dump keeps program records)."""
     paths = dump.manifest.get("call_paths") or []
     errors = []
     bad_paths = [i for i, x in enumerate(paths) if not isinstance(x, list) or not x
@@ -175,6 +178,8 @@ def check_call_paths(dump: RawDump) -> list[str]:
         i = int(np.flatnonzero(bad)[0])
         errors.append(f"tasks: {int(bad.sum())} call_paths are not an index of manifest."
                       f"call_paths ({len(paths)} paths), first gid {int(gid[i])}: {int(path[i])}")
+    if not dump.keeps_programs:
+        return errors
     # the smallest and largest offset of each path against the image of each task that
     # uses it
     ok = [isinstance(x, list) and x and i not in bad_paths for i, x in enumerate(paths)]

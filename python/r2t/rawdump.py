@@ -34,6 +34,15 @@ class RawDump:
     def complete(self) -> bool:
         return self.summary is not None
 
+    @property
+    def keeps_programs(self) -> bool:
+        """The dump keeps program records: not when filters.types is a list without
+        "programs", nor when it does not write programs.bin (filters.records)."""
+        types = (self.manifest.get("filters") or {}).get("types")
+        if isinstance(types, list) and "programs" not in types:
+            return False
+        return "programs" not in self.absent
+
 
 def load(raw_dir: Path) -> RawDump:
     """Reads every file of a dump. A partial last record is dropped (rule 7)."""
