@@ -362,9 +362,14 @@ html, body { overscroll-behavior: none; }
 .tok-lifetime { color: var(--series-5); }
 
 .open-url input { width: 320px; font: inherit; padding: var(--space-1) var(--space-3); border: var(--border-width) solid var(--color-border); border-radius: var(--radius-s); background: var(--color-surface); color: var(--color-ink); }
+.served-list { flex: 0 1 auto; min-height: 0; overflow: auto; }
 .served { border-collapse: collapse; }
 .served td { padding: 1px var(--space-4); }
 .served td.num { color: var(--color-ink-secondary); text-align: right; }
+.served td.status, .served td.modified { color: var(--color-ink-secondary); }
+.served td.modified { text-align: right; white-space: nowrap; }
+.served-filter { width: 320px; font: inherit; padding: var(--space-1) var(--space-3); border: var(--border-width) solid var(--color-border); border-radius: var(--radius-s); background: var(--color-surface); color: var(--color-ink); }
+pre.log { flex: 0 0 auto; max-height: 40vh; max-width: 100%; overflow: auto; margin: 0; font-size: 12px; padding: var(--space-4); border: var(--border-width) solid var(--color-border); white-space: pre-wrap; }
 
 /* Workspaces and areas (ui/Workspace.tsx, ui/Areas.tsx) */
 .workspace-body.areas { position: relative; display: block; background: var(--color-page); }

@@ -81,6 +81,22 @@ export function amount(v: number, unit: string): string {
 }
 
 /** A size in bytes: 512 B, 64 KB, 1.5 MB (1024). */
+/** A time (seconds since the epoch) as the time since then: "40 s ago", "5 min ago", "3 h ago",
+ * "12 d ago". */
+export function ago(epochS: number, nowMs = Date.now()): string {
+  const s = Math.max(0, nowMs / 1000 - epochS)
+  if (s < 60) return `${Math.round(s)} s ago`
+  if (s < 3600) return `${Math.floor(s / 60)} min ago`
+  if (s < 86400) return `${Math.floor(s / 3600)} h ago`
+  return `${Math.floor(s / 86400)} d ago`
+}
+
+/** A time (seconds since the epoch) as HH:MM, local time. */
+export function clock(epochS: number): string {
+  const d = new Date(epochS * 1000)
+  return `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`
+}
+
 export function bytes(v: number): string {
   return amount(v, 'B')
 }

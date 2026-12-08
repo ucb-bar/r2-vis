@@ -1,4 +1,4 @@
-"""Serve processed traces over HTTP on the loopback interface: `r2t-serve PATH... [--port N]`.
+"""Serve traces over HTTP on the loopback interface: `r2t-serve PATH... [--port N]`.
 
 The GUI opens a served trace by URL and reads its Parquet files by byte range, so a trace on
 a remote machine needs no copy: forward the port over SSH and open the printed link.
@@ -12,10 +12,20 @@ a remote machine needs no copy: forward the port over SSH and open the printed l
 * Cross-origin reads are allowed only from the origins in ALLOWED_ORIGINS and --allow-origin,
   so that another web page in the same browser cannot read a trace through the forward.
 
+* The server lists processed traces and raw dumps (r2sim --trace-raw) found up to --depth
+  levels below the given directories (servecache.py). It converts a raw dump on first open
+  into --cache (a directory "r2t-serve-cache" next to the first given path by default), never
+  into the dump's directory, and serves the conversion like a processed trace.
+
 Endpoints, below /TOKEN/:
-* `index.json`: {"traces": [{"name", "path", "files": {file: bytes}}]}.
+* `index.json`: {"traces": [{"name", "path", "kind", "modified", "files": {file: bytes}}]};
+  kind "trace" or "raw"; modified: the last write (seconds since the epoch); a raw entry also
+  has "status" (raw, running, converting with "seconds", ready, stale, failed with "log"),
+  "incomplete": true without summary.json, and "files" when it has a conversion.
 * `TRACE/FILE` and `TRACE/sources/FILE`: one file of a trace, with HEAD and
-  `Range: bytes=a-b` (206).
+  `Range: bytes=a-b` (206). A raw entry without a conversion answers 409 with its status.
+* `POST TRACE/convert`: starts the conversion of a raw entry (202 with its status; 409 for a
+  run in progress).
 """
 
 from __future__ import annotations
@@ -32,6 +42,8 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import quote, unquote
 
+from r2t.servecache import CACHE_NAME, DEFAULT_DEPTH, Conversions, Found, last_write, scan
+
 HOST = "127.0.0.1"
 DEFAULT_PORT = 8765
 APP_URL = "https://ucb-bar.github.io/r2-vis/"
@@ -44,42 +56,50 @@ RANGE = re.compile(r"bytes=(\d*)-(\d*)$")
 
 @dataclass(frozen=True)
 class Catalog:
-    """The traces that the server shows: the given .r2t directories, and the .r2t
-    directories directly inside the other given directories (scanned at each request)."""
+    """The traces that the server shows: processed traces and raw dumps up to `depth` levels
+    below the given directories (scanned at each request), and the conversions of the raw
+    dumps."""
 
     roots: tuple[Path, ...]
+    depth: int
+    conversions: Conversions
 
-    def traces(self) -> dict[str, Path]:
-        """By name: the directory name, or "NAME (PARENT)" for every trace whose directory name
-        another listed trace also has."""
-        listed = [trace for root in self.roots for trace in (
-            [root] if is_trace(root) else sorted(p for p in root.iterdir() if is_trace(p)))]
-        counts: dict[str, int] = {}
-        for trace in listed:
-            counts[trace.name] = counts.get(trace.name, 0) + 1
-        found: dict[str, Path] = {}
-        for trace in listed:
-            name = trace.name if counts[trace.name] == 1 else f"{trace.name} ({trace.parent.name})"
-            while name in found:
-                name = f"{name}~"
-            found[name] = trace
-        return found
+    def entries(self) -> dict[str, Found]:
+        return {f.name: f for f in scan(self.roots, self.depth, self.conversions.cache)}
 
     def index(self) -> dict:
-        return {"traces": [{"name": name, "path": str(path), "files": files_of(path)}
-                           for name, path in self.traces().items()]}
+        listed = []
+        for name, f in self.entries().items():
+            entry: dict = {"name": name, "path": str(f.path), "kind": "raw" if f.raw else "trace",
+                           "modified": last_write(f.path, f.raw)}
+            if f.raw:
+                entry.update(self.conversions.status(f.path))
+                out = self.conversions.output(f.path)
+                entry["files"] = files_of(out) if out is not None else {}
+            else:
+                entry["files"] = files_of(f.path)
+            listed.append(entry)
+        return {"traces": listed}
 
-    def file(self, trace: str, name: str) -> Path | None:
-        """The file, if it is a regular file directly inside a listed trace."""
-        root = self.traces().get(trace)
-        if root is None or name not in files_of(root):
+    def file(self, trace: str, name: str) -> Path | dict | None:
+        """The file, if it is a regular file directly inside a listed trace (or a raw dump's
+        conversion); a raw dump without a conversion gives its status; else None."""
+        f = self.entries().get(trace)
+        if f is None:
+            return None
+        root = self.conversions.output(f.path) if f.raw else f.path
+        if root is None:
+            return self.conversions.status(f.path)
+        if name not in files_of(root):
             return None
         return root / name
 
-
-def is_trace(path: Path) -> bool:
-    """A processed trace; a raw dump also has manifest.json, but no views.sql."""
-    return path.is_dir() and (path / "manifest.json").is_file() and (path / "views.sql").is_file()
+    def convert(self, trace: str) -> dict | None:
+        """Starts the conversion of a raw entry; its status, or None for no such entry."""
+        f = self.entries().get(trace)
+        if f is None or not f.raw:
+            return None
+        return self.conversions.start(f.path)
 
 
 def files_of(trace: Path) -> dict[str, int]:
@@ -136,10 +156,23 @@ def make_handler(catalog: Catalog, token: str, origins: frozenset[str], verbose:
             path = catalog.file(rest[0], "/".join(rest[1:]))
             if path is None:
                 return self.fail(HTTPStatus.NOT_FOUND)
+            if isinstance(path, dict):          # a raw dump not converted yet
+                return self.send_bytes(json.dumps(path).encode(), "application/json", body, HTTPStatus.CONFLICT)
             self.send_file(path, body)
 
-        def send_bytes(self, data: bytes, kind: str, body: bool) -> None:
-            self.send_response(HTTPStatus.OK)
+        def do_POST(self) -> None:
+            self.rfile.read(int(self.headers.get("Content-Length") or 0))   # keep the connection usable
+            parts = [unquote(p) for p in self.path.split("?", 1)[0].split("/")[1:]]
+            if len(parts) != 3 or not secrets.compare_digest(parts[0], token) or parts[2] != "convert":
+                return self.fail(HTTPStatus.NOT_FOUND)
+            st = catalog.convert(parts[1])
+            if st is None:
+                return self.fail(HTTPStatus.NOT_FOUND)
+            code = HTTPStatus.CONFLICT if st["status"] == "running" else HTTPStatus.ACCEPTED
+            self.send_bytes(json.dumps(st).encode(), "application/json", True, code)
+
+        def send_bytes(self, data: bytes, kind: str, body: bool, status: HTTPStatus = HTTPStatus.OK) -> None:
+            self.send_response(status)
             self.send_header("Content-Type", kind)
             self.send_header("Content-Length", str(len(data)))
             self.send_header("Cache-Control", "no-store")
@@ -190,7 +223,7 @@ def make_handler(catalog: Catalog, token: str, origins: frozenset[str], verbose:
             self.send_header("Access-Control-Expose-Headers",
                              "Content-Range, Content-Length, Accept-Ranges")
             if preflight:
-                self.send_header("Access-Control-Allow-Methods", "GET, HEAD, OPTIONS")
+                self.send_header("Access-Control-Allow-Methods", "GET, HEAD, POST, OPTIONS")
                 self.send_header("Access-Control-Allow-Headers", "Range")
                 self.send_header("Access-Control-Allow-Private-Network", "true")
                 self.send_header("Access-Control-Max-Age", "600")
@@ -240,7 +273,11 @@ def app_link(url: str) -> str:
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="Serve r2t traces on 127.0.0.1 for the r2-vis GUI")
     ap.add_argument("paths", type=Path, nargs="*",
-                    help="a trace directory (RUN.r2t), or a directory of trace directories")
+                    help="a trace directory (RUN.r2t) or raw dump, or a directory to search for them")
+    ap.add_argument("--depth", type=int, default=DEFAULT_DEPTH,
+                    help=f"directory levels between a given directory and a trace (default {DEFAULT_DEPTH})")
+    ap.add_argument("--cache", type=Path,
+                    help=f"where raw dumps are converted (default: {CACHE_NAME} next to the first path)")
     ap.add_argument("--port", type=int, default=DEFAULT_PORT, help=f"default {DEFAULT_PORT}")
     ap.add_argument("--allow-origin", action="append", default=[],
                     help="another origin that may read the traces, e.g. http://127.0.0.1:4173")
@@ -261,10 +298,12 @@ def main(argv: list[str] | None = None) -> int:
     if missing:
         print(f"error: not a directory: {', '.join(map(str, missing))}", file=sys.stderr)
         return 2
-    catalog = Catalog(tuple(p.resolve() for p in args.paths))
-    if not catalog.traces():
-        print("error: no processed trace (a directory with manifest.json and views.sql) found",
-              file=sys.stderr)
+    roots = tuple(p.resolve() for p in args.paths)
+    cache = (args.cache or roots[0].parent / CACHE_NAME).resolve()
+    catalog = Catalog(roots, args.depth, Conversions(cache))
+    if not catalog.entries():
+        print("error: no trace (a directory with manifest.json and views.sql) or raw dump "
+              "(manifest.json and tasks.bin) found", file=sys.stderr)
         return 2
     token = load_token(args.new_token)
     origins = frozenset(ALLOWED_ORIGINS + tuple(args.allow_origin))
@@ -275,11 +314,12 @@ def main(argv: list[str] | None = None) -> int:
         print(f"error: cannot listen on {HOST}:{args.port}: {e.strerror}", file=sys.stderr)
         return 2
     base = f"http://{HOST}:{server.server_port}/{token}/"
-    names = list(catalog.traces())
+    names = list(catalog.entries())
     print(f"serving {len(names)} trace(s) on {base}", flush=True)
+    print(f"  raw dumps are converted into {cache}", flush=True)
     print(f"  all: {app_link(base)}", flush=True)
     for name in names if len(names) <= LINKS else []:
-        print(f"  {name}: {app_link(base + quote(name) + '/')}", flush=True)
+        print(f"  {name}: {app_link(base + quote(name, safe='') + '/')}", flush=True)
     print(f"remote machine: ssh -L {server.server_port}:{HOST}:{server.server_port} HOST, "
           "then open a link above", flush=True)
     try:

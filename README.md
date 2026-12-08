@@ -76,7 +76,7 @@ files in the browser and needs no server.
 loopback interface only (127.0.0.1):
 
 ```bash
-pixi run r2t-serve RUN.r2t        # or a directory of .r2t directories
+pixi run r2t-serve RUN.r2t        # or a directory to search for traces
 ```
 
 It prints an `ssh -L` command and one link per trace. Forward the port
@@ -89,6 +89,21 @@ restarts until a reboot; `--new-token` makes a new one, and
 `r2t-serve --url` prints the URL. The interface keeps a list of recent
 servers. The browser asks once for access to the local network; allow
 it.
+
+`r2t-serve` also lists raw dumps (`r2sim --trace-raw`). It searches each
+given directory to a depth of 3 directories (`--depth N`). When you open
+a raw dump, the server converts it with `r2t-convert` and the interface
+shows the time since the start; then the trace opens. The server writes
+the conversion into a cache directory (`--cache DIR`; by default
+`r2t-serve-cache` next to the first given path), and never into the
+directory of the dump. When the dump changes, its conversion is stale:
+the interface converts it again, and you can open the old conversion
+while you wait. A dump without `summary.json` that changed in the last 2
+minutes is a run in progress, and the server does not convert it. A dump
+without `summary.json` and without recent changes is incomplete (a run
+that stopped); the server converts it like the others. The list shows
+the last written traces first, with the time of the last write, and a
+box above the list filters it by name.
 
 ## Sources
 

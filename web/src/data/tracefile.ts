@@ -86,7 +86,20 @@ export async function blobText(b: Blob): Promise<string> {
 
 // ---- r2t-serve ---------------------------------------------------------------------------------
 
-export interface ServedTrace { name: string; path: string; files: Record<string, number> }
+/** A raw dump that r2t-serve converts on first open: not converted, a run in progress (no
+ * summary.json, written in the last 2 minutes), converting, converted, converted from an
+ * older dump or format, or the conversion failed. */
+export type RawStatus = 'raw' | 'running' | 'converting' | 'ready' | 'stale' | 'failed'
+
+/** A listed trace; its last write (seconds since the epoch); a raw dump has kind "raw", its
+ * status, "incomplete" without summary.json (a run that stopped), and the files of its
+ * conversion. */
+export interface ServedTrace {
+  name: string; path: string; files: Record<string, number>; modified?: number
+  kind?: 'trace' | 'raw'; status?: RawStatus; seconds?: number; log?: string[]; incomplete?: boolean
+}
+
+export type ConversionStatus = Pick<ServedTrace, 'status' | 'seconds' | 'log'>
 
 /** A server URL as typed or from #trace=: the base (…/TOKEN/) and the trace name, if the
  * URL names one (…/TOKEN/NAME/). */
@@ -105,6 +118,14 @@ export async function fetchIndex(base: string): Promise<ServedTrace[]> {
   if (!res.ok) throw new Error(`${base}index.json: HTTP ${res.status}`)
   const json = (await res.json()) as { traces?: ServedTrace[] }
   return json.traces ?? []
+}
+
+/** Asks the server to convert a raw dump; its status (converting, or why not). */
+export async function startConversion(base: string, name: string): Promise<ConversionStatus> {
+  const res = await get(`${traceUrl(base, name)}convert`, { method: 'POST' })
+  if (res.status === 404) throw new Error(`${base}: no raw dump named ${name}, or r2t-serve does not convert raw dumps (too old).`)
+  if (!res.ok && res.status !== 409) throw new Error(`${traceUrl(base, name)}convert: HTTP ${res.status}`)
+  return (await res.json()) as ConversionStatus
 }
 
 /** The URL of a served trace (what #trace= holds). */
