@@ -11,9 +11,13 @@ as r2-toolchain's README describes, then run `r2-build --config
 The `gemm` crate is for `configs/rtx6000.yaml`: it uses the DMA engine and
 the linear HBM range of the root node, and the four Atlas PEs of an SM.
 `configs/2p.yaml` and `configs/2p-smem.yaml` do not have them, and the
-crate does not compile for them. The images use descriptor ABI version 3:
-build them with r2-toolchain dabbe58 or later, and run them on r2-sim
-cbceb61 or later. To run the root program, give r2-sim an image file with
+crate does not compile for them. The images use descriptor ABI version 4
+(the source is the same as for version 3): build them with r2-toolchain
+1e9dd6a or later, and run them on r2-sim 789a1b9 or later. r2-sim
+41b3d32 and later charge each Atlas matmul of rtx6000 at its exact shape
+(`quantize: none`), so a warp's 64 x 64 x 32 matmul takes about 1,028
+cycles; a run on an older r2-sim pads it to a 128 x 128 tile (about 4,100
+cycles). To run the root program, give r2-sim an image file with
 one entry, `imem = "root"` and `elf = "<crate>/out/gemm.elf"`, and use
 `r2sim run --config configs/rtx6000.yaml --program rv --image FILE`.
 
