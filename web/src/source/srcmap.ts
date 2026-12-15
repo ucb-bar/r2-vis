@@ -25,6 +25,9 @@ export interface Descriptor {
   dst: Field
   deps: Field[]
   args: Record<string, Field>
+  /** version 3: a deps list that the source gives as one expression the build cannot follow
+   * (`deps` is then []) */
+  deps_expr?: Field
 }
 
 /** region: a `// region: <text>` … `// endregion` block of the source (summary = text).
@@ -79,6 +82,8 @@ export interface Item {
   /** a Muon task: the fields of its argument block, in block order (the kernel's fields in
    * `kernels`; a value past the task's args_bytes is null) */
   kernel_args?: Record<string, Field>
+  /** version 3, a Muon task: the name of its kernel in `kernels`, when the source names it */
+  kernel?: string
 }
 
 export interface Program {
@@ -155,6 +160,7 @@ function staticFields(it: Item): void {
   if (it.descriptor) {
     fill(it.descriptor.dst)
     it.descriptor.deps.forEach(fill)
+    fill(it.descriptor.deps_expr)
     Object.values(it.descriptor.args).forEach(fill)
   }
   Object.values(it.child_args ?? {}).forEach(fill)

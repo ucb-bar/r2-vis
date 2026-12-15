@@ -7,7 +7,7 @@ import { bytesAt, isBytes, isDict, type BytesColumn, type Column, type DictColum
 import type { Trace } from '../data/trace'
 import { count } from '../ui/format'
 import { decodeStruct, hexWords, singleFieldType, type AddressText, type FieldRow, type Types } from './structs'
-import type { Affine, Field, Item, Kernel, Node, Trips } from './srcmap'
+import { f32Of, flagsOf, type Affine, type Field, type Item, type Kernel, type Node, type Trips } from './srcmap'
 
 /** A field of an opcode's argument area (manifest.desc_fields, raw 1.13). */
 export interface DescField {
@@ -164,6 +164,7 @@ export class RunData {
     if (versions.some((v) => v !== null)) dst.version = aggregate(versions) as Trips<number>
     if (d?.dst.bytes !== undefined) dst.bytes = d.dst.bytes
     out.descriptor = { dst, deps: this.depsOf(item, tasks), args: this.argsOf(item, tasks) }
+    if (d?.deps_expr) out.descriptor.deps_expr = { expr: d.deps_expr.expr, value: null }
     // a spawn's arguments come from spawn_args (spawnView); the map's values only for a trace
     // without the bytes
     if (item.child_args && this.hasSpawnBytes) out.child_args = staticItem({ ...item, descriptor: undefined }).child_args
@@ -284,7 +285,11 @@ export class RunData {
         const b = bytesAt(data, r)
         if (f.offset + size > b.length) return null
         const v = readUnsigned(b, f.offset, size)
-        return f.type === 'u64' ? this.address(v) ?? String(v) : String(v)
+        // the display text (Readable formats only the map's values): an address, a float,
+        // the names of the set flags
+        if (f.type === 'u64') return this.address(v) ?? String(v)
+        if (f.type === 'f32') return f32Of(String(v))
+        return f.name === 'flags' ? flagsOf(String(v), kernel.flags) : String(v)
       })
       out[f.name] = { expr: item.kernel_args?.[f.name]?.expr ?? null, value: aggregate(list) }
     }
@@ -540,6 +545,7 @@ export function staticItem(item: Item): Item {
       deps: item.descriptor.deps.map(clear),
       args: Object.fromEntries(Object.entries(item.descriptor.args).map(([k, f]) => [k, clear(f)])),
     }
+    if (item.descriptor.deps_expr) out.descriptor.deps_expr = clear(item.descriptor.deps_expr)
   }
   if (item.kernel_args) out.kernel_args = Object.fromEntries(Object.entries(item.kernel_args).map(([k, f]) => [k, clear(f)]))
   if (item.child_args) out.child_args = Object.fromEntries(Object.entries(item.child_args).map(([k, f]) => [k, clear(f)]))

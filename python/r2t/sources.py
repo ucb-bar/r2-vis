@@ -1,7 +1,7 @@
 """Source maps that go into a processed trace: `OUT/sources/NAME.json.gz` (format 1.11; gzip of
 the map's bytes as read; `NAME.json` in format 1.10).
 
-A source map (r2-toolchain docs/source-map.md, version 1 or 2) belongs to a run when one of its
+A source map (r2-toolchain docs/source-map.md, version 1, 2 or 3) belongs to a run when one of its
 programs has the image of a program that ran: equal `image.sha256` and the manifest's
 `images[].sha256` (raw 1.10). The candidates are the maps given with --srcmap and a
 `srcmap.json` next to an image file of the run, or one directory up (r2-build writes
@@ -21,7 +21,7 @@ import pyarrow as pa
 from r2t.placement import ProgramMap
 
 SOURCES_DIR = "sources"
-MAP_VERSIONS = (1, 2)
+MAP_VERSIONS = (1, 2, 3)
 
 
 def candidates(images: list[dict], given: list[Path]) -> list[Path]:
@@ -80,7 +80,7 @@ def copy_maps(images: list[dict], given: list[Path], out: Path) -> list[dict]:
         if not programs:
             if path in given_set:
                 print(f"warning: {path}: no program of this map ran in the trace "
-                      "(image sha256 differs, or not a source map of version 1 or 2)",
+                      "(image sha256 differs, or not a source map of version 1, 2 or 3)",
                       file=sys.stderr)
             continue
         if shas <= covered.keys():

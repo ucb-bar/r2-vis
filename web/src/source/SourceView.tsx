@@ -19,6 +19,7 @@ import { itemPcs, linkFor, programIndex, taskSource, type LoadedMap, type MapPro
 import { tokenSpans } from './parts'
 import { InlinedMarker, opColor, Readable, regionKey, type CardLinks } from './Readable'
 import { RunData, spawnView, staticItem, waitView, type RunView, type WaitsView } from './runvalues'
+import { argsLayout } from './structs'
 import { tokenizeRust, type Token } from './rust'
 import { DepIndex, inlinedItemsOf, innermostAt, programFiles, type Item, type Kernel, type Node, type SourceMap } from './srcmap'
 
@@ -149,14 +150,14 @@ export function SourceView({ maps, error, onOpen, trace, store, request }: Props
       }
       return it
     }
-    const argsType = (name: string | undefined) => map.programs.find((q) => q.program === name)?.args?.type
+    const argsOf = (name: string | undefined) => map.programs.find((q) => q.program === name)?.args
     const spawns = new Map<Node, ReturnType<RunView['spawn']>>()
     const spawn = (n: Node) => {
       if (n.item.kind !== 'invoke' || !rd.hasSpawnBytes) return null
       if (!spawns.has(n)) {
         const typeOf = (name: string | null) => {
-          const type = argsType(name ?? item(n).program)
-          return map.types && type && map.types[type] ? { types: map.types, type } : null
+          const args = argsOf(name ?? item(n).program)
+          return args ? argsLayout(map.types, args.type, args.bytes) : null
         }
         spawns.set(n, spawnView(rd, n.item, link.tasksOf(mp, n), typeOf))
       }

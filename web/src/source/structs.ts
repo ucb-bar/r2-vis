@@ -136,6 +136,17 @@ export function hexWords(data: Uint8Array, shown: number): { shown: FieldRow[]; 
   return { shown: rows.slice(0, k), hidden: rows.slice(k) }
 }
 
+/** The layout of a program's arguments (map version 3 `programs[].args`): its struct in
+ * `types`, or, for a type that is not a struct (`u64`), one field `args` of that type; null
+ * for a type the map does not describe. */
+export function argsLayout(types: Types | undefined, type: string | undefined, bytes: number):
+  { types: Types; type: string } | null {
+  if (!type) return null
+  if (types?.[type]) return { types, type }
+  if (SIZES[type] === undefined) return null
+  return { types: { args: { bytes, fields: [{ name: 'args', offset: 0, bytes: SIZES[type], type }] } }, type: 'args' }
+}
+
 /** A layout of one unsigned field that fills a struct of 1, 2, 4 or 8 bytes (the only layout
  * certain without the map's types: map version 2 child_args with one field). */
 export function singleFieldType(name: string, bytes: number): Types | null {

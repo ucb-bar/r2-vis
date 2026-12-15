@@ -275,6 +275,8 @@ export class SourceLink {
       }
     }
     const out = new Map<string, Producer>()
+    // the tasks already in each producer (a large item has 100k of them: no Array.includes)
+    const seen = new Map<Producer, Set<number>>()
     for (const t of this.tasksOf(mp, n)) {
       for (const r of this.depsByConsumer.get(t) ?? []) {
         if ((idx ? idx[r] : 0) !== k || producer[r] < 0) continue
@@ -288,8 +290,10 @@ export class SourceLink {
           e = { mp: at && 'mp' in at ? at.mp : null, node: at && 'mp' in at ? at.node : null,
             program: src?.name ?? '', pc: src?.pc ?? null, tasks: [] }
           out.set(key, e)
+          seen.set(e, new Set())
         }
-        if (!e.tasks.includes(p)) e.tasks.push(p)
+        const s = seen.get(e) as Set<number>
+        if (!s.has(p)) { s.add(p); e.tasks.push(p) }
       }
     }
     return [...out.values()]

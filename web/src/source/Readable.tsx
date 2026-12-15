@@ -432,7 +432,9 @@ export function Readable(p: ReadableProps) {
     const d = it.descriptor
     const id = d?.args.kernel ? firstValue(d.args.kernel.value) : null
     const names = new Set(entries.map(([k]) => k))
-    const kernel = kernelOf(p.kernels, id)
+    // the run's kernel id, else the kernel that the source names (version 3), else the one
+    // whose fields are the item's
+    const kernel = kernelOf(p.kernels, id) ?? (it.kernel ? p.kernels?.find((kk) => kk.name === it.kernel) : undefined)
       ?? p.kernels?.find((kk) => kk.fields.length === names.size && kk.fields.every((f) => names.has(f.name)))
     const ab = d?.args.args_bytes ? firstValue(d.args.args_bytes.value) : null
     const mismatch = kernel !== undefined && ab !== null && Number(ab) !== kernel.bytes
@@ -450,7 +452,8 @@ export function Readable(p: ReadableProps) {
     const reached = it.pc !== null && it.pc !== undefined
     for (const [k, f] of entries) {
       const def = kernel?.fields.find((x) => x.name === k)
-      const shown: Field = def?.type === 'f32' ? { ...f, value: mapTrips(f.value, f32Of) }
+      // run values come formatted (runvalues.ts); the map's values are bits and numbers
+      const shown: Field = p.run ? f : def?.type === 'f32' ? { ...f, value: mapTrips(f.value, f32Of) }
         : k === 'flags' ? { ...f, value: mapTrips(f.value, (v) => flagsOf(v, kernel?.flags)) } : f
       const empty = tripEntries<string>(f.value).every((e) => e.value === null)
       const val = empty ? (reached ? <span className="src-unknown">—</span> : null) : value(shown, `t:${n.id}|karg.${k}`)
@@ -594,13 +597,19 @@ export function Readable(p: ReadableProps) {
         const mask: Field = { expr: dst.expr, value: dst.mask as Trips<string> }
         fieldLines(fields, 'mask', mask, `${n.id}|mask`, value(mask, `t:${n.id}|mask`))
       }
-      if (d.deps.length) {
-        const open = isOpen(`d:${n.id}`, false)
+      // deps_expr (version 3): the list as one expression of the source; its keys come from
+      // the run
+      const depsExpr = d.deps_expr?.expr ?? null
+      if (d.deps.length || depsExpr !== null) {
+        const open = d.deps.length > 0 && isOpen(`d:${n.id}`, false)
         fields.push(
           <div key={`${n.id}|deps`} className="rd-field">
-            <span className="rd-name"><button className="rd-fold" onClick={(e) => { e.stopPropagation(); toggle(`d:${n.id}`, false) }}>{open ? '▾' : '▸'}</button>deps</span>
+            <span className="rd-name">{d.deps.length > 0 && <button className="rd-fold" onClick={(e) => { e.stopPropagation(); toggle(`d:${n.id}`, false) }}>{open ? '▾' : '▸'}</button>}deps</span>
             <span className="rd-eq">=</span>
-            <span className="rd-value">[{d.deps.length}]{!open && d.deps.length === 1 && <> {producers(n, d.deps[0], 0)}</>}</span>
+            <span className="rd-value">
+              {depsExpr !== null && <><span className="rd-kexpr">{code(depsExpr)}</span>{d.deps.length > 0 && <span className="rd-karrow"> → </span>}</>}
+              {d.deps.length > 0 && <>[{d.deps.length}]{!open && d.deps.length === 1 && <> {producers(n, d.deps[0], 0)}</>}</>}
+            </span>
           </div>,
         )
         if (open) {

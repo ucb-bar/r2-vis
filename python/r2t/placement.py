@@ -1,4 +1,5 @@
-"""Where a task is in its program's source map (r2-toolchain docs/source-map.md, version 2):
+"""Where a task is in its program's source map (r2-toolchain docs/source-map.md, versions 2
+and 3; the keys used here are the same in both):
 its item, from the task's pc and call path (raw 1.11 `call_path`).
 
 The first element of a call path is a `call_pcs` entry of a `call` item of the program
