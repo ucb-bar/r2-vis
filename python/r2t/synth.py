@@ -11,12 +11,14 @@ span, so charges overlap up to the lane count), and unlimited links take the int
 the chunk or message hop that uses them.
 
     python -m r2t.synth OUT_DIR --tasks 20000 [--seed 1] [--zstd]
-    python -m r2t.synth DIR --suite          # tiny, small, medium, partial, crashed, small-zstd
+    python -m r2t.synth DIR --suite          # tiny, small, medium, partial, crashed, small-zstd,
+                                             # small-133
 """
 
 from __future__ import annotations
 
 import argparse
+import hashlib
 import heapq
 import json
 import math
@@ -109,6 +111,7 @@ class Task:
     pending: int = 0
     retire_on_complete: bool = False
     waiters: list[Callable[[int], None]] = field(default_factory=list)
+    site: int | None = None   # index of the program action that invoked it (the RV pc)
 
 
 @dataclass(slots=True)
@@ -121,6 +124,8 @@ class Program:
     start: int | None = None
     end: int | None = None
     invoked: list[Task] = field(default_factory=list)
+    wait_from: int | None = None     # the cycle the current wait or fence began
+    fence_open: list[Task] = field(default_factory=list)   # tasks open when a fence began
 
 
 @dataclass(slots=True)
@@ -144,6 +149,8 @@ class Recorder:
         self.pending: list[tuple] = []
         # versions: (nu, base) -> [start, len, task key, last version]
         self.versions: dict[tuple[int, int], list] = {}
+        # program waits (raw 1.13): nu, start, end, producer key|-1, base, version|None, site
+        self.waits: list[tuple] = []
         self.strings: list[str] = []
         self._string_id: dict[str, int] = {}
 
@@ -549,6 +556,7 @@ class Engine:
                         lambda tc, prog=prog: self.at(tc, self.advance, prog))
                     return
                 prog.invoked.append(task)
+                task.site = prog.ptr
                 prog.ptr += 1
                 end = self.scalar_work(prog.nu, t, C_INVOKE, task.key)
                 if task.nu == prog.nu:
@@ -578,11 +586,36 @@ class Engine:
                 return
             if op == "wait":
                 task = action[1]
+                if prog.wait_from is None:
+                    prog.wait_from = t
                 if task.complete is None:
                     task.waiters.append(lambda tc, prog=prog: self.at(tc, self.advance, prog))
                     return
+                end = max(t, task.complete + C_RESOLVE)
+                self.rec.waits.append((prog.nu, prog.wait_from, end, task.key, task.dst_base,
+                                       task.version, prog.ptr))
+                prog.wait_from = None
                 prog.ptr += 1
-                t = max(t, task.complete + C_RESOLVE)
+                t = end
+                continue
+            if op == "fence":
+                # waits for every task of the program still open; the producer is the last
+                # of them to complete (none open: no producer, no stall)
+                if prog.wait_from is None:
+                    prog.wait_from = t
+                    prog.fence_open = [x for x in prog.invoked if x.complete is None]
+                pending = next((x for x in prog.fence_open if x.complete is None), None)
+                if pending is not None:
+                    pending.waiters.append(lambda tc, prog=prog: self.at(tc, self.advance, prog))
+                    return
+                last = max(prog.fence_open, key=lambda x: x.complete, default=None)
+                end = t if last is None else max(t, last.complete + C_RESOLVE)
+                self.rec.waits.append((prog.nu, prog.wait_from, end,
+                                       -1 if last is None else last.key, 0, None, prog.ptr))
+                prog.wait_from = None
+                prog.fence_open = []
+                prog.ptr += 1
+                t = end
                 continue
             if op == "mark":
                 self.rec.marks.append((t, self.rec.string(action[1]), prog.nu))
@@ -628,12 +661,15 @@ def producer_state(producer: Task | None) -> int:
 class Workload:
     """Builds the programs and tasks of the toy workload (times are set by the engine)."""
 
-    def __init__(self, eng: Engine, iterations: int, seed: int) -> None:
+    def __init__(self, eng: Engine, iterations: int, seed: int, rv: bool = False) -> None:
         self.eng = eng
         self.topo = eng.topo
         self.res = eng.res
         self.iterations = iterations
         self.rng = random.Random(seed)
+        # RV programs (raw 1.13 variant): also a wait on a versioned key every 16 iterations
+        # and fences
+        self.rv = rv
 
     def nid(self, path: str) -> int:
         return self.topo.node_id[path]
@@ -698,6 +734,8 @@ class Workload:
             join = self.join_task(gpc, [(sp, gpc) for sp in spawns],
                                   make_label("join", 0, 0, 8 + g, 0), 1)
             prog.actions += [("invoke", join), ("wait", join), ("mark", "gpc_done")]
+            if self.rv:
+                prog.actions.append(("fence",))   # nothing open: no producer, no stall
             gpc_programs.append(prog)
         prog = Program(root, "forward", [("mark", "start")], None)
         spawns = [self.spawn_task(root, gp, g) for g, gp in enumerate(gpc_programs)]
@@ -843,6 +881,8 @@ class Workload:
                     ("invoke", dma_o)]
         mine["vec"].append(vec)
         mine["out"].append(dma_o)
+        if self.rv and i % 16 == 15:
+            actions.append(("wait", dma_w))
         if i % JOIN_EVERY == JOIN_EVERY - 1:
             producers = [(vec, nu), (mine["vec"][-2], nu), (mine["out"][-2], gnu)]
             join = self.join_task(nu, producers, make_label("join", 0, layer, unit, i),
@@ -857,6 +897,8 @@ class Workload:
         gnu = self.nid(f"root.gpc{g}")
         producers = [(t, gnu) for t in mine["out"][-4:]] + [(mine["vec"][-1], nu)]
         join = self.join_task(nu, producers, make_label("join", 1, 0, g * self.topo.sms + s, 0), 5)
+        if self.rv:
+            prog.actions.append(("fence",))
         prog.actions += [("invoke", join), ("wait", join), ("send", gnu, "VersionReset")]
 
 
@@ -877,6 +919,9 @@ class Dump:
     strings: list[str]
     records: dict[str, np.ndarray]
     truncate: dict[str, int] = field(default_factory=dict)  # bytes cut off a file's end
+    # not written: per task record the program action that invoked it (`site`), and the
+    # program waits with the action index in `pc` (rv() makes RV records of them)
+    extra: dict[str, np.ndarray] = field(default_factory=dict)
 
     def write(self, out: Path, compress: bool) -> None:
         if out.exists():
@@ -884,7 +929,7 @@ class Dump:
         out.mkdir(parents=True)
         (out / "manifest.json").write_text(json.dumps(self.manifest, indent=1))
         (out / "strings.txt").write_text("".join(f"{s}\n" for s in self.strings))
-        written = self.manifest["filters"]["records"] or list(raw.RECORD_FILES)
+        written = self.manifest["filters"]["records"] or list(self.manifest["records"])
         for name in written:
             data = self.records[name]
             cut = self.truncate.get(name, 0)
@@ -920,7 +965,9 @@ def collect(eng: Engine, params: dict, wall: float) -> tuple[Dump, dict]:
     for name in ("call", "invoke", "ready", "issue", "complete", "retire", "queued", "sent"):
         t_rec[name] = nullable([getattr(t, name) for t in tasks], NULL64, "u8")
     write_time = np.where(t_rec["retire"] == NULL64, end_time, t_rec["retire"])
-    t_rec = t_rec[np.argsort(write_time, kind="stable")]
+    order = np.argsort(write_time, kind="stable")
+    t_rec = t_rec[order]
+    site = nullable([t.site for t in tasks], NULL32, "u4")[order]
 
     c = np.array(rec.chunks, dtype=object).reshape(-1, 6)
     c_rec = np.zeros(len(c), dtype=raw.record_dtype(raw.LAYOUTS["chunks"]))
@@ -998,15 +1045,31 @@ def collect(eng: Engine, params: dict, wall: float) -> tuple[Dump, dict]:
     write_time = np.where(e_rec["end"] == NULL64, end_time, e_rec["end"])
     e_rec = e_rec[np.argsort(write_time, kind="stable")]
 
+    # raw 1.13: the files of descs, blocks and waits, empty (no RV programs; rv() fills them)
     records = {"tasks": t_rec, "chunks": c_rec, "deps": d_rec, "charges": g_rec,
-               "programs": p_rec, "marks": m_rec, "entries": e_rec}
+               "programs": p_rec, "marks": m_rec, "entries": e_rec,
+               **{name: np.zeros(0, dtype=raw.record_dtype(raw.LAYOUTS[name]))
+                  for name in sorted(raw.RAW_113_RECORDS)}}
+    w_rec = np.zeros(len(rec.waits), dtype=raw.record_dtype(raw.LAYOUTS["waits"]))
+    if rec.waits:
+        cols = list(zip(*rec.waits, strict=True))
+        w_rec["nu"] = cols[0]
+        w_rec["start"] = cols[1]
+        w_rec["end"] = cols[2]
+        w_rec["producer"] = gid_of[np.array(cols[3], dtype=np.int64)]
+        w_rec["base"] = cols[4]
+        w_rec["version"] = nullable(list(cols[5]), NULL32, "u4")
+        w_rec["pc"] = cols[6]
+        w_rec["call_path"] = NULL32
     manifest = make_manifest(topo, params)
     summary = make_summary(end_time, eng.events, wall, records)
     busy = np.bincount(g_rec["resource"], weights=g_rec["cycles"], minlength=len(topo.resources))
     stats = {"end_time": end_time, "resources": [
         {"name": r["name"], "kind": r["kind"], "busy_cycles": int(busy[r["id"]])}
         for r in topo.resources if r["rate"] is not None]}
-    return Dump(manifest, summary, list(rec.strings), records), stats
+    dump = Dump(manifest, summary, list(rec.strings), records,
+                extra={"site": site, "waits": w_rec})
+    return dump, stats
 
 
 def make_manifest(topo: Topology, params: dict) -> dict:
@@ -1040,16 +1103,213 @@ def make_summary(end_time: int, events: int, wall: float, records: dict) -> dict
 
 
 def generate(tasks: int, seed: int, gpcs: int = 2, sms: int = 4, acc: bool = False,
-             rw: bool = False, banks: int = 0) -> tuple[Dump, dict]:
-    """Runs the toy workload sized to about `tasks` tasks."""
+             rw: bool = False, banks: int = 0, rv: bool = False) -> tuple[Dump, dict]:
+    """Runs the toy workload sized to about `tasks` tasks; with `rv` as RV programs with the
+    raw 1.13 records (rv())."""
     t0 = time.perf_counter()
     eng = Engine(build(gpcs, sms, acc, rw, banks))
     iterations = max(1, round(tasks / (gpcs * sms * TASKS_PER_ITERATION)))
-    root = Workload(eng, iterations, seed).build()
+    root = Workload(eng, iterations, seed, rv).build()
     eng.at(0, eng.program_start, root)
     eng.run()
     params = {"generator": "r2t.synth", "tasks": tasks, "seed": seed, "iterations": iterations}
-    return collect(eng, params, time.perf_counter() - t0)
+    if rv:
+        params["rv"] = True
+    dump, stats = collect(eng, params, time.perf_counter() - t0)
+    return (rv_dump(dump) if rv else dump), stats
+
+
+# ---------------------------------------------------------------------------------------
+# Variant: RV programs (raw 1.13: pcs, an image, descs, blocks, waits)
+# ---------------------------------------------------------------------------------------
+
+# raw 1.13 layouts that grow the 1.0 records: the task record of raw 1.11 (120 B) and the
+# program record with its image (raw 1.10)
+TASKS_RV = raw.LAYOUTS["tasks"] + [["flags", "u32"], ["dst_mask", "u32"], ["pc", "u32"],
+                                   ["call_path", "u32"]]
+PROGRAMS_RV = [f if f[0] != "pad2" else ["image", "u32"] for f in raw.LAYOUTS["programs"]]
+
+
+def desc_field(name: str, offset: int, nbytes: int, kind: str = "u", **extra) -> dict:
+    return {"name": name, "offset": offset, "bytes": nbytes, "kind": kind, **extra}
+
+
+# The argument areas of descriptor ABI 4 (the approved table of r2-sim assignment 123), by
+# the opcode names of this generator.
+DESC_FIELDS = {
+    "join": [],
+    "spawn": [
+        desc_field("child", 0, 2, "child"), desc_field("epoch", 2, 2),
+        desc_field("entry", 4, 4, "imem"), desc_field("args", 8, 8, "addr"),
+    ],
+    "dma": [
+        desc_field("src", 0, 8, "addr"), desc_field("dst", 8, 8, "addr"),
+        desc_field("row_bytes", 16, 4), desc_field("rows", 20, 4),
+        desc_field("src_stride", 24, 4), desc_field("dst_stride", 28, 4),
+    ],
+    "atlas.matmul": [
+        desc_field("a", 0, 8, "addr"), desc_field("b", 8, 8, "addr"),
+        desc_field("a2", 16, 4, "i"), desc_field("b2", 20, 4, "i"),
+        *[desc_field(name, 24 + 2 * k, 2)
+          for k, name in enumerate(["lda", "ldb", "ldc", "m", "n", "k"])],
+        desc_field("types", 36, 2, "dtype"),
+        desc_field("flags", 38, 2, "flags", bits={"ACCUMULATE": 0, "KEEP": 1, "TRANSPOSE_B": 2}),
+    ],
+    "muon.vector": [
+        desc_field("kernel", 0, 2, "kernel"), desc_field("args_bytes", 2, 2),
+        desc_field("args", 8, 8, "addr"),
+    ],
+}
+
+# A Muon kernel registry in the source map's shape (two kernels).
+KERNELS = [
+    {"id": 0, "name": "opaque", "summary": "a task with a time and no data", "bytes": 24,
+     "fields": [{"name": "src", "type": "u64", "offset": 0, "meaning": "the address read"},
+                {"name": "ops", "type": "u32", "offset": 8, "meaning": "lane operations"},
+                {"name": "bytes_in", "type": "u32", "offset": 12, "meaning": "bytes read"},
+                {"name": "bytes_out", "type": "u32", "offset": 16, "meaning": "bytes written"},
+                {"name": "latency", "type": "u32", "offset": 20, "meaning": "fixed latency"}],
+     "flags": {}},
+    {"id": 1, "name": "scale", "summary": "y = alpha * x, optional ReLU", "bytes": 20,
+     "fields": [{"name": "src", "type": "u64", "offset": 0, "meaning": "read: f32 x"},
+                {"name": "n", "type": "u32", "offset": 8, "meaning": "elements"},
+                {"name": "alpha", "type": "f32", "offset": 12, "meaning": "the factor"},
+                {"name": "flags", "type": "u32", "offset": 16, "meaning": "RELU"}],
+     "flags": {"RELU": 0}},
+]
+
+# The one image of the RV variant: every program of the workload; a pc is 4 bytes per
+# program action.
+IMAGE_PROGRAMS = ["forward", "gpc_stage", "sm_loop"]
+CALL_PATHS = [[0x40]]   # the matmul invokes are made in a helper called from offset 0x40
+
+
+def pack(area: np.ndarray, fields: list[dict], values: dict[str, np.ndarray]) -> None:
+    """Writes per-row values into the fields of byte areas (little-endian; a negative value
+    of an `i` field as two's complement)."""
+    for f in fields:
+        v = values.get(f["name"])
+        if v is None:
+            continue
+        v = np.asarray(v, dtype=np.int64).astype(np.uint64)
+        for i in range(f["bytes"]):
+            area[:, f["offset"] + i] = ((v >> np.uint64(8 * i)) & np.uint64(0xFF)).astype(np.uint8)
+
+
+def area_size(fields: list[dict]) -> int:
+    return max((f["offset"] + f["bytes"] for f in fields), default=0)
+
+
+def rv_dump(dump: Dump) -> Dump:
+    """The dump as one of RV programs (raw 1.13): one image holds every program; a task's pc
+    is the offset of the program action that invoked it; the matmuls have a call path; one
+    descs record per task, a kind 0 block per muon.vector task and a kind 1 block per spawn
+    task; the program waits (dump.extra) with their pcs."""
+    m = json.loads(json.dumps(dump.manifest))
+    r = dump.records
+    site = dump.extra["site"]
+    waits = dump.extra["waits"].copy()
+    nbytes = 4 * int(max(site[site != NULL32].max(initial=0), waits["pc"].max(initial=0)) + 1)
+    nbytes = -(-max(nbytes, 0x100) // 4096) * 4096
+    image = {"file": "synthetic/synth.bin", "imem": "root", "base": 0, "bytes": nbytes,
+             "sha256": hashlib.sha256(b"r2t.synth rv image").hexdigest(),
+             "programs": IMAGE_PROGRAMS}
+
+    t = r["tasks"]
+    tasks = np.zeros(len(t), dtype=raw.record_dtype(TASKS_RV))
+    for name in t.dtype.names:
+        tasks[name] = t[name]
+    tasks["dst_mask"] = 0xFFFFFFFF
+    tasks["pc"] = np.where(site == NULL32, NULL32, site * 4)
+    tasks["call_path"] = np.where(t["opcode"] == OP_MATMUL, 0, NULL32)
+    p = r["programs"]
+    programs = np.zeros(len(p), dtype=raw.record_dtype(PROGRAMS_RV))
+    for name in p.dtype.names:
+        programs["image" if name == "pad2" else name] = p[name]
+    programs["image"] = 0
+
+    rv = t[site != NULL32]
+    rv = rv[np.argsort(rv["gid"], kind="stable")]
+    gid = rv["gid"].astype(np.int64)
+    descs = np.zeros(len(rv), dtype=raw.record_dtype(raw.LAYOUTS["descs"]))
+    descs["gid"] = rv["gid"]
+    descs["opcode"] = rv["opcode"]
+    base = rv["dst_base"].astype(np.int64)
+    length = np.minimum(rv["dst_len"].astype(np.int64), 0xFFFFFFFF)
+    kernel = gid % len(KERNELS)
+    values = {
+        OP_SPAWN: {"child": gid % 4, "epoch": 0, "entry": 0x100 + 0x40 * (gid % 4),
+                   "args": base},
+        OP_DMA: {"src": 0x8_0000_0000 + gid * 0x1000, "dst": base, "row_bytes": length,
+                 "rows": 1, "src_stride": length, "dst_stride": length},
+        OP_MATMUL: {"a": base - 0x20000, "b": base - 0x40000, "a2": -(gid % 3), "b2": gid % 5,
+                    "lda": 128, "ldb": 128, "ldc": 128, "m": 128, "n": 128, "k": 1024,
+                    "types": 0x0221, "flags": gid % 8},
+        OP_VECTOR: {"kernel": kernel,
+                    "args_bytes": np.array([k["bytes"] for k in KERNELS])[kernel],
+                    "args": base + 0x8000},
+    }
+    for code, name in enumerate(OPCODES):
+        sel = rv["opcode"] == code
+        fields = DESC_FIELDS[name]
+        descs["args_bytes"][sel] = area_size(fields)
+        if fields and sel.any():
+            area = descs["area"][sel]
+            pack(area, fields, {k: np.broadcast_to(v, len(sel))[sel] if np.ndim(v) else
+                                np.full(int(sel.sum()), v) for k, v in values[code].items()})
+            descs["area"][sel] = area
+
+    vec = rv[rv["opcode"] == OP_VECTOR]
+    spawn = rv[rv["opcode"] == OP_SPAWN]
+    blocks = np.zeros(len(vec) + len(spawn), dtype=raw.record_dtype(raw.LAYOUTS["blocks"]))
+    blocks["gid"][: len(vec)] = vec["gid"]
+    blocks["kind"][: len(vec)] = raw.BLOCK_MUON
+    vk = vec["gid"].astype(np.int64) % len(KERNELS)
+    blocks["kernel"][: len(vec)] = vk
+    blocks["bytes"][: len(vec)] = np.array([k["bytes"] for k in KERNELS])[vk]
+    # kernel 0 (opaque): src, ops, bytes_in, bytes_out, latency; kernel 1 (scale): src, n,
+    # alpha (f32), flags
+    data = np.zeros((len(vec), 96), np.uint8)
+    vbase = vec["dst_base"].astype(np.int64)
+    words = np.zeros((len(vec), 6), np.uint32)
+    words[:, 0] = vbase & 0xFFFFFFFF
+    words[:, 1] = vbase >> 32
+    words[:, 2] = np.where(vk == 0, 4096, 8192)
+    alpha = np.full(len(vec), 0.5, np.float32).view(np.uint32)
+    words[:, 3] = np.where(vk == 0, 65536, alpha)
+    words[:, 4] = np.where(vk == 0, 32768, vec["gid"] % 2)
+    words[:, 5] = np.where(vk == 0, 7, 0)
+    data[:, :24] = words.view(np.uint8).reshape(len(vec), 24)
+    blocks["data"][: len(vec)] = data
+    n = len(vec)
+    blocks["gid"][n:] = spawn["gid"]
+    blocks["kind"][n:] = raw.BLOCK_SPAWN_ARGS
+    blocks["kernel"][n:] = NULL16
+    blocks["bytes"][n:] = 16
+    sdata = np.zeros((len(spawn), 96), np.uint8)
+    sw = np.zeros((len(spawn), 4), np.uint32)
+    sw[:, 0] = spawn["gid"]
+    sw[:, 1] = 64
+    sw[:, 2] = spawn["dst_base"].astype(np.int64) & 0xFFFFFFFF
+    sw[:, 3] = 1
+    sdata[:, :16] = sw.view(np.uint8).reshape(len(spawn), 16)
+    blocks["data"][n:] = sdata
+
+    waits["pc"] = waits["pc"] * 4
+    waits = waits[np.argsort(waits["end"], kind="stable")]   # written when the wait ends
+
+    m["records"] = {**m["records"], "tasks": TASKS_RV, "programs": PROGRAMS_RV,
+                    "descs": raw.LAYOUTS["descs"], "blocks": raw.LAYOUTS["blocks"],
+                    "waits": raw.LAYOUTS["waits"]}
+    m["images"] = [image]
+    m["call_paths"] = CALL_PATHS
+    m["descriptor_abi"] = 4
+    m["desc_fields"] = DESC_FIELDS
+    m["kernels"] = KERNELS
+    records = {**r, "tasks": tasks, "programs": programs, "descs": descs, "blocks": blocks,
+               "waits": waits}
+    summary = dict(dump.summary, counts={k: int(len(v)) for k, v in records.items()})
+    return Dump(m, summary, dump.strings, records)
 
 
 # ---------------------------------------------------------------------------------------
@@ -1128,6 +1388,8 @@ def crashed(dump: Dump, fraction: float) -> Dump:
         "programs": p[(p["end"] != NULL64) & (p["end"] < cut)],
         "marks": r["marks"][r["marks"]["time"] < cut],
         "entries": r["entries"][(r["entries"]["end"] != NULL64) & (r["entries"]["end"] < cut)],
+        "descs": r["descs"][:0], "blocks": r["blocks"][:0],
+        "waits": r["waits"][(r["waits"]["end"] != NULL64) & (r["waits"]["end"] < cut)],
     }
     truncate = {"tasks": 50, "charges": 13}
     return Dump(dump.manifest, None, dump.strings, kept, truncate)
@@ -1149,6 +1411,10 @@ def write_suite(out: Path) -> None:
     small.write(out / "small", compress=False)
     (out / "small.stats.json").write_text(json.dumps(stats, indent=1))
     small.write(out / "small-zstd", compress=True)
+    # raw 1.13: RV programs with descs, blocks and waits
+    rv, stats = timed("small-133", lambda: generate(20_000, 2, rv=True))
+    rv.write(out / "small-133", compress=False)
+    (out / "small-133.stats.json").write_text(json.dumps(stats, indent=1))
     end = small.summary["end_time"]
     partial(small, ["root.gpc0.sm1"], (end // 3, 2 * end // 3),
             ["tasks", "chunks", "deps", "charges", "messages", "programs", "entries"]).write(
@@ -1180,15 +1446,19 @@ def main(argv: list[str] | None = None) -> None:
                     help="separate write channels and SMEM write ports (2p-smem.yaml, raw 1.5)")
     ap.add_argument("--banks", type=int, default=0,
                     help="HBM as this many banks behind a hash link (former 2p-hbm-sliced.yaml)")
+    ap.add_argument("--rv", action="store_true",
+                    help="RV programs with the raw 1.13 records (pcs, an image, descs, blocks, "
+                         "waits)")
     ap.add_argument("--suite", action="store_true",
-                    help="write tiny, small, medium, partial, crashed, small-zstd into OUT")
+                    help="write tiny, small, medium, partial, crashed, small-zstd, small-133 "
+                         "into OUT")
     args = ap.parse_args(argv)
     if args.suite:
         write_suite(args.out)
         return
     dump, stats = timed(args.out.name,
                         lambda: generate(args.tasks, args.seed, args.gpcs, args.sms, args.acc,
-                                         args.rw, args.banks))
+                                         args.rw, args.banks, args.rv))
     dump.write(args.out, args.zstd)
     if args.stats:
         args.stats.write_text(json.dumps(stats, indent=1))

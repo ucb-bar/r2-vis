@@ -1,4 +1,4 @@
-"""The raw dump format of trace-raw.md v1.12 (reads 1.0 to 1.11): record layouts, null values, file
+"""The raw dump format of trace-raw.md v1.13 (reads 1.0 to 1.12): record layouts, null values, file
 access."""
 
 from __future__ import annotations
@@ -10,7 +10,7 @@ from pathlib import Path
 import numpy as np
 import zstandard
 
-RAW_VERSION = (1, 12)
+RAW_VERSION = (1, 13)
 
 # Record layouts of trace-raw.md Section 4, as [name, type] in file order.
 LAYOUTS: dict[str, list[list[str]]] = {
@@ -44,6 +44,17 @@ LAYOUTS: dict[str, list[list[str]]] = {
         ["version", "u32"], ["nu", "u16"], ["peer", "u16"], ["table", "u8"], ["flags", "u8"],
         ["pad", "u16"],
     ],
+    # raw 1.13: the run-time values of the source map (all three optional)
+    "descs": [["gid", "u32"], ["opcode", "u16"], ["args_bytes", "u16"], ["area", "u8[48]"]],
+    "blocks": [
+        ["gid", "u32"], ["kind", "u8"], ["pad", "u8"], ["bytes", "u16"], ["kernel", "u16"],
+        ["pad2", "u16"], ["data", "u8[96]"],
+    ],
+    "waits": [
+        ["start", "u64"], ["end", "u64"], ["base", "u64"], ["version", "u32"],
+        ["producer", "u32"], ["pc", "u32"], ["call_path", "u32"], ["nu", "u16"], ["pad", "u16"],
+        ["pad2", "u32"],
+    ],
 }
 
 # Version 1.7 names two charge fields after their new meaning (trace-raw 4.4): the u32 at
@@ -57,6 +68,11 @@ USAGE_ONE = 65536   # usage of one slot (raw 1.7)
 
 # Record files that a dump of an earlier version does not list (read as absent).
 OPTIONAL_RECORDS = {"entries"}
+# Record files new in raw 1.13: not recorded before 1.13; from 1.13 written (empty when there
+# are no records) unless the filters drop them.
+RAW_113_RECORDS = {"descs", "blocks", "waits"}
+# blocks.kind (raw 1.13)
+BLOCK_MUON, BLOCK_SPAWN_ARGS = 0, 1
 
 # The Neutrino tables of entries.bin (trace-raw 4.7), by code; the manifest's capacity keys.
 ENTRY_TABLES = ["pending", "versions", "inbound_refs", "inbound_invokes", "outbound_deps",
@@ -76,9 +92,17 @@ MESSAGE_KINDS = [
 DIR_READ, DIR_WRITE, DIR_WORK = 0, 1, 2
 
 
+def field_type(kind: str) -> str | tuple[str, tuple[int]]:
+    """The numpy type of a layout field type: `u8`, `u16`, `u32`, `u64`, or a byte array
+    `u8[N]` (raw 1.13). Another type: KeyError or ValueError."""
+    if kind.startswith("u8[") and kind.endswith("]"):
+        return (_NUMPY_TYPES["u8"], (int(kind[3:-1]),))
+    return _NUMPY_TYPES[kind]
+
+
 def record_dtype(layout: list[list[str]]) -> np.dtype:
     """The packed little-endian numpy dtype of a record layout."""
-    return np.dtype([(name, _NUMPY_TYPES[kind]) for name, kind in layout])
+    return np.dtype([(name, field_type(kind)) for name, kind in layout])
 
 
 def null_of(dtype: np.dtype) -> int:

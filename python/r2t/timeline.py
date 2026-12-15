@@ -36,7 +36,8 @@ NULL_OWNER = 0xFFFFFFFF
 def parquet_options(schema: pa.Schema) -> dict:
     """Writer options of every table (trace-format Section 2, pinned physical layout), set
     explicitly: zstd level 3, data pages v1, dictionary encoding for strings only,
-    DELTA_BINARY_PACKED for integers, BYTE_STREAM_SPLIT for floats, PLAIN for booleans."""
+    DELTA_BINARY_PACKED for integers, BYTE_STREAM_SPLIT for floats, PLAIN for booleans and
+    binary (BLOB) columns."""
     encoding, dictionary = {}, []
     for f in schema:
         kind = f.type
@@ -46,7 +47,7 @@ def parquet_options(schema: pa.Schema) -> dict:
             encoding[f.name] = "DELTA_BINARY_PACKED"
         elif pa.types.is_floating(kind):
             encoding[f.name] = "BYTE_STREAM_SPLIT"
-        elif pa.types.is_boolean(kind):
+        elif pa.types.is_boolean(kind) or pa.types.is_binary(kind):
             encoding[f.name] = "PLAIN"
         else:
             raise ValueError(f"no pinned encoding for column {f.name} of type {kind}")

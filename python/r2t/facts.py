@@ -116,23 +116,88 @@ def task_programs(tasks: np.ndarray, programs: np.ndarray) -> pa.Array:
     nu = src_nu and start <= call <= end (end null: the end of the run); NULL if none. A
     Neutrino runs one program at a time. Program ids are the rows of programs_table."""
     tasks = tasks[np.argsort(tasks["gid"], kind="stable")]
+    return programs_at(tasks["src_nu"], tasks["call"], programs)
+
+
+def programs_at(nus: np.ndarray, times: np.ndarray, programs: np.ndarray) -> pa.Array:
+    """Per (nu, time): the program of that Neutrino with start <= time <= end (end null:
+    the end of the run), as a row of programs_table; NULL if none."""
     programs = programs[np.lexsort((programs["start"], programs["nu"]))]
     end, end_null = nullable(programs, "end")
     end = np.where(end_null, np.iinfo(np.int64).max, end.astype(np.int64))
     nu = programs["nu"].astype(np.int64)
-    src = tasks["src_nu"].astype(np.int64)
-    call = tasks["call"].astype(np.int64)
-    # The last program of the task's node that started at or before the call (one sorted
-    # key: nu above bit 40, cycles below).
+    src = nus.astype(np.int64)
+    at = times.astype(np.int64)
+    # The last program of the node that started at or before the time (one sorted key: nu
+    # above bit 40, cycles below).
     pos = np.searchsorted(nu * (1 << 40) + programs["start"].astype(np.int64),
-                          src * (1 << 40) + call, side="right") - 1
+                          src * (1 << 40) + at, side="right") - 1
     found = pos >= 0
     pos = np.where(found, pos, 0)
     # end inclusive: with zero instruction costs a program's last invokes and its return are
     # in the same cycle (a node's next start comes at least one cycle after)
     if len(programs):
-        found &= (nu[pos] == src) & (call <= end[pos])
+        found &= (nu[pos] == src) & (at <= end[pos])
     return masked(pos, ~found, pa.int32())
+
+
+def byte_column(area: np.ndarray, length: np.ndarray) -> pa.Array:
+    """A binary column: per row the first `length` bytes (at most the area's width) of a
+    fixed byte array field."""
+    n = np.minimum(length.astype(np.int64), area.shape[1])
+    keep = np.arange(area.shape[1])[None, :] < n[:, None]
+    offsets = np.concatenate([[0], np.cumsum(n)]).astype(np.int32)
+    data = np.ascontiguousarray(area[keep])
+    return pa.Array.from_buffers(pa.binary(), len(n),
+                                 [None, pa.py_buffer(offsets), pa.py_buffer(data)])
+
+
+def descs_table(rec: np.ndarray) -> pa.Table:
+    """The argument areas of the RV tasks' descriptors (raw 1.13), sorted by gid. `args`:
+    the area as the program wrote it, args_bytes long (at most the 48 bytes recorded)."""
+    rec = rec[np.argsort(rec["gid"], kind="stable")]
+    return pa.table({
+        "gid": pa.array(rec["gid"].astype(np.int32)),
+        "opcode": pa.array(rec["opcode"].astype(np.int32)),
+        "args_bytes": pa.array(rec["args_bytes"].astype(np.int32)),
+        "args": byte_column(rec["area"], rec["args_bytes"]),
+    })
+
+
+def blocks_table(rec: np.ndarray) -> pa.Table:
+    """Argument blocks (raw 1.13), sorted by (gid, kind): a Muon task's block (kind 0) and a
+    started program's argument struct (kind 1). `data`: `bytes` long (at most 96 recorded)."""
+    rec = rec[np.lexsort((rec["kind"], rec["gid"]))]
+    kernel, kernel_null = nullable(rec, "kernel")
+    return pa.table({
+        "gid": pa.array(rec["gid"].astype(np.int32)),
+        "kind": pa.array(rec["kind"].astype(np.int8)),
+        "bytes": pa.array(rec["bytes"].astype(np.int32)),
+        "kernel": masked(kernel, kernel_null, pa.int32()),
+        "data": byte_column(rec["data"], rec["bytes"]),
+    })
+
+
+def waits_table(rec: np.ndarray, programs: np.ndarray) -> pa.Table:
+    """The nu.waits of the RV programs (raw 1.13), sorted by (nu, start); `program` as
+    tasks.program, by the wait's start."""
+    rec = rec[np.lexsort((rec["start"], rec["nu"]))]
+    end, end_null = nullable(rec, "end")
+    version, version_null = nullable(rec, "version")
+    producer, producer_null = nullable(rec, "producer")
+    pc, pc_null = nullable(rec, "pc")
+    path, path_null = nullable(rec, "call_path")
+    return pa.table({
+        "nu": pa.array(rec["nu"].astype(np.int32)),
+        "start": pa.array(rec["start"].astype(np.int64)),
+        "end": masked(end, end_null, pa.int64()),
+        "base": pa.array(rec["base"], type=pa.uint64()),
+        "version": masked(version, version_null, pa.uint32()),
+        "producer": masked(producer, producer_null, pa.int32()),
+        "pc": masked(pc, pc_null, pa.int32()),
+        "call_path": masked(path, path_null, pa.int32()),
+        "program": programs_at(rec["nu"], rec["start"], programs),
+    })
 
 
 def chunks_table(rec: np.ndarray) -> pa.Table:

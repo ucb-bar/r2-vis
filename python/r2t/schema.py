@@ -272,6 +272,46 @@ TABLES: dict[str, tuple[str, dict[str, str]]] = {
         "pc": "IMEM offset of the call instruction (jal, jalr or c.jalr) in the image of the "
               "task's program, in the coordinates of tasks.pc",
     }),
+    "descs": ("The argument areas of the descriptors of the RV programs' tasks (format 1.15, "
+              "raw 1.13), sorted by gid: one row per task with a pc, every opcode. "
+              "manifest.desc_fields gives the fields of an opcode's area (name, offset, bytes, "
+              "kind). Empty when the dump has no descs (source.absent_records).", {
+        "gid": "task id (tasks.gid)",
+        "opcode": "opcode code (opcodes.id), as in tasks",
+        "args_bytes": "size of the argument area in bytes (0 for a join)",
+        "args": "the argument area as the program wrote it (BLOB), args_bytes long; an area "
+                "of more than 48 bytes keeps its first 48",
+    }),
+    "blocks": ("Argument blocks (format 1.15, raw 1.13), sorted by (gid, kind): the argument "
+               "block of a Muon task (kind 0; its fields from manifest.kernels) and the "
+               "argument struct of a started program (kind 1, gid = the spawn task; its "
+               "fields from the source map). Empty when the dump has no blocks.", {
+        "gid": "task id: the Muon task (kind 0) or the spawn task (kind 1)",
+        "kind": "0 Muon argument block, 1 argument struct of a started program",
+        "bytes": "size of the block in bytes",
+        "kernel": "Muon kernel id (manifest.kernels) for kind 0; NULL for kind 1",
+        "data": "the block (BLOB), `bytes` long; a block of more than 96 bytes keeps its "
+                "first 96",
+    }),
+    "waits": ("The nu.waits of the RV programs, the fence included (format 1.15, raw 1.13), "
+              "sorted by (nu, start). Empty when the dump has no waits.", {
+        "nu": "node id of the Neutrino whose program waited",
+        "start": "cycle the program waited",
+        "end": "cycle the program resumed; NULL if still waiting at the end of the run "
+               "(end - start = the stall)",
+        "base": "byte address of the key; 0 for the fence",
+        "version": "the key's version (as tasks.version); NULL for an unversioned key and "
+                   "the fence",
+        "producer": "gid of the task whose completion let the program go on (also when it "
+                    "did not stall); for the fence the last open task to complete; NULL for "
+                    "a fence with no open task, a key that no task of the dump writes, or a "
+                    "producer outside the dump",
+        "pc": "IMEM offset of the nu.wait in the image of the program (as tasks.pc)",
+        "call_path": "call path of the nu.wait (call_paths.path, as tasks.call_path); NULL "
+                     "in the program function",
+        "program": "the program that waited (programs.id): the program on nu with start <= "
+                   "start <= end",
+    }),
     "usage": ("Attribution (format 1.5): the charges summed per resource, charge block and "
               "owner, sorted by (resource, block, gid, program), so that a resource's rows "
               "are contiguous. A range [a, b): the blocks inside it from here, the two edge "

@@ -43,6 +43,11 @@ class RawDump:
             return False
         return "programs" not in self.absent
 
+    def recorded(self, name: str) -> bool:
+        """The dump records `name` (raw 1.13 descs, blocks, waits: a raw 1.13 dump whose
+        filters keep the type)."""
+        return name not in self.absent
+
 
 def load(raw_dir: Path) -> RawDump:
     """Reads every file of a dump. A partial last record is dropped (rule 7)."""
@@ -62,8 +67,15 @@ def load(raw_dir: Path) -> RawDump:
         strings.pop()
     summary = raw.load_json(raw_dir / "summary.json")
     dump = RawDump(manifest, summary, strings, {})
+    version = tuple(manifest.get("version", (1, 0)))
     for name in raw.RECORD_FILES:
         layout = manifest.get("records", {}).get(name)
+        # descs, blocks, waits: not recorded before raw 1.13, nor when the filters drop them;
+        # else like the other files (a layout, and the file, empty when there are no records)
+        if name in raw.RAW_113_RECORDS and (version < (1, 13) or not kept(manifest, name)):
+            dump.absent.append(name)
+            dump.records[name] = np.zeros(0, dtype=raw.record_dtype(raw.LAYOUTS[name]))
+            continue
         if layout is None and name in raw.OPTIONAL_RECORDS:
             dump.absent.append(name)
             dump.records[name] = np.zeros(0, dtype=raw.record_dtype(raw.LAYOUTS[name]))
@@ -94,6 +106,14 @@ def load(raw_dir: Path) -> RawDump:
         # A view of the file's bytes, without the copy that slicing would make.
         dump.records[name] = np.frombuffer(data, dtype=dtype, count=whole // dtype.itemsize)
     return dump
+
+
+def kept(manifest: dict, name: str) -> bool:
+    """The filters keep record type `name`: filters.types and filters.records (lists, or
+    null for all) both allow it."""
+    filters = manifest.get("filters") or {}
+    return all(not isinstance(filters.get(k), list) or name in filters[k]
+               for k in ("types", "records"))
 
 
 def ratio(value) -> float | None:
@@ -153,13 +173,18 @@ def bridges_to_links(manifest: dict) -> None:
 def check_layout(name: str, layout: list[list[str]]) -> None:
     """The manifest layout must start with the Section 4 fields (the charges: of 1.6 or of
     1.7); later fields are allowed, and a later version may give a pad field a name and a
-    meaning (raw 1.10: programs `pad2` is `image`)."""
+    meaning (raw 1.10: programs `pad2` is `image`). A byte array is `u8[N]`."""
     expected = raw.LAYOUTS[name]
-    head = [list(f) for f in layout[: len(expected)]]
-    same = len(head) == len(expected) and all(
-        h == e or (e[0].startswith("pad") and h[1] == e[1]) for h, e in zip(head, expected))
-    if not same and not (name == "charges" and head == raw.CHARGES_17):
-        raise FormatError(f"layout of {name} does not match trace-raw v1.3: {layout}")
+    try:
+        head = [[f[0], raw.field_type(f[1])] for f in layout[: len(expected)]]
+    except (KeyError, ValueError):
+        raise FormatError(f"layout of {name} has an unknown field type: {layout}") from None
+    want = [[f[0], raw.field_type(f[1])] for f in expected]
+    same = len(head) == len(want) and all(
+        h == e or (e[0].startswith("pad") and h[1] == e[1]) for h, e in zip(head, want))
+    if not same and not (name == "charges" and [list(f) for f in layout[:8]] == raw.CHARGES_17):
+        raise FormatError(f"layout of {name} does not match trace-raw "
+                          f"v{raw.RAW_VERSION[0]}.{raw.RAW_VERSION[1]}: {layout}")
 
 
 def nullable(records: np.ndarray, name: str) -> tuple[np.ndarray, np.ndarray]:

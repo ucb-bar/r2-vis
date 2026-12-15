@@ -1,11 +1,11 @@
-"""The checks of trace-raw.md Section 8 (v1.12), plus a few format checks. Vectorized."""
+"""The checks of trace-raw.md Section 8 (v1.13), plus a few format checks. Vectorized."""
 
 from __future__ import annotations
 
 import numpy as np
 
 from r2t import raw
-from r2t.facts import optional_field, present, task_programs, untracked
+from r2t.facts import optional_field, present, programs_at, task_programs, untracked
 from r2t.rawdump import RawDump, nullable
 from r2t.timeline import Charges
 
@@ -38,8 +38,13 @@ def run(dump: RawDump, gids: np.ndarray, ch: Charges, stats: dict | None) -> lis
         errors += check_call_paths(dump)
     if tuple(m.get("version", (1, 0))) >= (1, 12):
         errors += check_image_bases(dump)
+    errors += check_descs(dump)
+    errors += check_blocks(dump)
+    errors += check_waits(dump)
     errors += check_write_channels(m, slots)
-    if not dump.partial:
+    # a dump without summary.json lacks the records of its open programs: orphans() counts
+    # their charges for convert's note
+    if not dump.partial and dump.complete:
         errors += check_program_owners(ch)
     return errors
 
@@ -101,7 +106,11 @@ def check_images(dump: RawDump) -> list[str]:
                           f"which has no record named {names[i]}")
     tasks, has_image, k, base, size = task_images(dump)
     pc, pc_null = optional_field(tasks, "pc")
+    # a dump without summary.json (the process died) lacks the records of the programs open
+    # then: a task without a program record is not checked (convert notes them, orphans())
     bad = ~pc_null & ~has_image
+    if not dump.complete:
+        bad &= ~np.asarray(task_programs(tasks, dump.records["programs"]).is_null())
     if bad.any():
         errors.append(f"tasks: {int(bad.sum())} tasks with a pc whose program has no image, "
                       f"first gid {int(tasks['gid'][np.flatnonzero(bad)[0]])}")
@@ -117,6 +126,24 @@ def check_images(dump: RawDump) -> list[str]:
                       f"{int(tasks['gid'][i])}: pc {int(pc[i]):#x}, image {int(k[i])} of "
                       f"{int(size[i])} B at {int(base[i]):#x}")
     return errors
+
+
+def orphans(dump: RawDump, ch: Charges) -> tuple[int, int, int]:
+    """In a dump without summary.json that keeps programs: the tasks with a pc, the waits and
+    the charges whose program has no record (a process that died writes no record of its
+    open programs; their checks are skipped). (0, 0, 0) for a whole dump; the charges are
+    not counted in a partial dump (its filters drop programs)."""
+    if dump.complete or not dump.keeps_programs:
+        return 0, 0, 0
+    n_charges = 0 if dump.partial else int(ch.program_unknown.sum())
+    progs = dump.records["programs"]
+    tasks = dump.records["tasks"]
+    tasks = tasks[np.argsort(tasks["gid"], kind="stable")]
+    pc_null = optional_field(tasks, "pc")[1]
+    n_tasks = int((~pc_null & np.asarray(task_programs(tasks, progs).is_null())).sum())
+    w = dump.records["waits"]
+    n_waits = int(np.asarray(programs_at(w["nu"], w["start"], progs).is_null()).sum())
+    return n_tasks, n_waits, n_charges
 
 
 def check_image_bases(dump: RawDump) -> list[str]:
@@ -196,6 +223,169 @@ def check_call_paths(dump: RawDump) -> list[str]:
     return errors
 
 
+def area_sizes(dump: RawDump) -> dict[int, int]:
+    """Per opcode code with desc_fields (raw 1.13): the size of its argument area, the end
+    of its last field (0 for an opcode without fields, a join)."""
+    fields = dump.manifest.get("desc_fields") or {}
+    opcodes = dump.manifest.get("opcodes") or []
+    return {k: max((f["offset"] + f["bytes"] for f in fields[name]), default=0)
+            for k, name in enumerate(opcodes) if name in fields}
+
+
+def area_field(area: np.ndarray, offset: int, nbytes: int) -> np.ndarray:
+    """An unsigned little-endian field of the argument areas, as uint64."""
+    out = np.zeros(len(area), np.uint64)
+    for i in range(nbytes):
+        out |= area[:, offset + i].astype(np.uint64) << np.uint64(8 * i)
+    return out
+
+
+def check_descs(dump: RawDump) -> list[str]:
+    """Raw 1.13: one descs record per gid; its opcode is the task's (where the task has a
+    record; gids without one: check_gid_refs); args_bytes at most the opcode's area size
+    from desc_fields, which must name every opcode of the records."""
+    if not dump.recorded("descs"):
+        return []
+    d = dump.records["descs"]
+    errors = []
+    gids = np.sort(d["gid"].astype(np.int64))
+    dup = np.flatnonzero(np.diff(gids) == 0)
+    if len(dup):
+        errors.append(f"descs: {len(dup)} duplicate gids, first {int(gids[dup[0]])}")
+    tasks = dump.records["tasks"]
+    tasks = tasks[np.argsort(tasks["gid"], kind="stable")]
+    tg = tasks["gid"].astype(np.int64)
+    known = present(tg, d["gid"].astype(np.int64))
+    row = np.minimum(np.searchsorted(tg, d["gid"].astype(np.int64)), max(len(tg) - 1, 0))
+    bad = known & (tasks["opcode"][row] != d["opcode"]) if len(tg) else known
+    if bad.any():
+        i = int(np.flatnonzero(bad)[0])
+        errors.append(f"descs: {int(bad.sum())} records with another opcode than their task, "
+                      f"first gid {int(d['gid'][i])}: {int(d['opcode'][i])}, task "
+                      f"{int(tasks['opcode'][row[i]])}")
+    sizes = area_sizes(dump)
+    if len(d) and dump.manifest.get("desc_fields") is None:
+        return errors + ["manifest: descs records without desc_fields"]
+    codes = np.unique(d["opcode"])
+    missing = [int(c) for c in codes if int(c) not in sizes]
+    if missing:
+        errors.append(f"manifest.desc_fields: no fields for opcodes {missing} of the descs "
+                      "records")
+    limit = np.array([sizes.get(k, 1 << 16) for k in range(int(codes.max(initial=0)) + 1)],
+                     np.int64)
+    bad = d["args_bytes"].astype(np.int64) > limit[d["opcode"]] if len(d) else np.zeros(0, bool)
+    if bad.any():
+        i = int(np.flatnonzero(bad)[0])
+        errors.append(f"descs: {int(bad.sum())} records with args_bytes above the opcode's "
+                      f"area, first gid {int(d['gid'][i])}: {int(d['args_bytes'][i])} B, "
+                      f"area {int(limit[d['opcode'][i]])} B")
+    return errors
+
+
+def check_blocks(dump: RawDump) -> list[str]:
+    """Raw 1.13: kind is 0 or 1, one block per (gid, kind); a kind 1 block has no kernel;
+    a kind 0 block's kernel equals the `kernel` field of its gid's descs record (when the
+    dump records descs and has that record)."""
+    if not dump.recorded("blocks"):
+        return []
+    b = dump.records["blocks"]
+    errors = []
+    bad = b["kind"] > raw.BLOCK_SPAWN_ARGS
+    if bad.any():
+        errors.append(f"blocks: {int(bad.sum())} records of an unknown kind, first gid "
+                      f"{int(b['gid'][np.flatnonzero(bad)[0]])}: {int(b['kind'][bad][0])}")
+    key = np.sort(b["gid"].astype(np.int64) * 2 + b["kind"].astype(np.int64))
+    dup = np.flatnonzero(np.diff(key) == 0)
+    if len(dup):
+        errors.append(f"blocks: {len(dup)} duplicate (gid, kind), first gid "
+                      f"{int(key[dup[0]] // 2)}")
+    kernel, kernel_null = nullable(b, "kernel")
+    bad = (b["kind"] == raw.BLOCK_SPAWN_ARGS) & ~kernel_null
+    if bad.any():
+        errors.append(f"blocks: {int(bad.sum())} kind 1 records with a kernel, first gid "
+                      f"{int(b['gid'][np.flatnonzero(bad)[0]])}")
+    if not dump.recorded("descs"):
+        return errors
+    d = dump.records["descs"]
+    d = d[np.argsort(d["gid"], kind="stable")]
+    muon = b[(b["kind"] == raw.BLOCK_MUON)]
+    if not len(muon) or not len(d):
+        return errors
+    fields = dump.manifest.get("desc_fields") or {}
+    opcodes = dump.manifest.get("opcodes") or []
+    dg = d["gid"].astype(np.int64)
+    has = present(dg, muon["gid"].astype(np.int64))
+    row = np.minimum(np.searchsorted(dg, muon["gid"].astype(np.int64)), len(dg) - 1)
+    want = np.full(len(muon), -1, np.int64)
+    for code in np.unique(d["opcode"][row[has]]):
+        name = opcodes[int(code)] if int(code) < len(opcodes) else None
+        f = next((f for f in fields.get(name, []) if f.get("kind") == "kernel"), None)
+        sel = has & (d["opcode"][row] == code)
+        if f is None:
+            errors.append(f"blocks: {int(sel.sum())} kind 0 records whose task's opcode {name} "
+                          "has no kernel field in desc_fields")
+            continue
+        want[sel] = area_field(d["area"][row[sel]], f["offset"], f["bytes"]).astype(np.int64)
+    bad = (want >= 0) & (muon["kernel"].astype(np.int64) != want)
+    if bad.any():
+        i = int(np.flatnonzero(bad)[0])
+        errors.append(f"blocks: {int(bad.sum())} kind 0 records whose kernel is not the "
+                      f"descriptor's, first gid {int(muon['gid'][i])}: {int(muon['kernel'][i])}, "
+                      f"descriptor {int(want[i])}")
+    return errors
+
+
+def check_waits(dump: RawDump) -> list[str]:
+    """Raw 1.13: start <= end; when the dump keeps programs, a wait has a program (only
+    checked in a whole dump: not partial, with summary.json) and its pc is in that program's
+    image ([base, base + bytes)); a call_path is an index of call_paths."""
+    if not dump.recorded("waits"):
+        return []
+    w = dump.records["waits"]
+    errors = []
+    end, end_null = nullable(w, "end")
+    bad = ~end_null & (end < w["start"])
+    if bad.any():
+        i = int(np.flatnonzero(bad)[0])
+        errors.append(f"waits: {int(bad.sum())} waits that end before they start, first on "
+                      f"node {int(w['nu'][i])} at {int(w['start'][i])}: end {int(end[i])}")
+    path, path_null = nullable(w, "call_path")
+    paths = dump.manifest.get("call_paths") or []
+    bad = ~path_null & (path.astype(np.int64) >= len(paths))
+    if bad.any():
+        errors.append(f"waits: {int(bad.sum())} call_paths are not an index of manifest."
+                      f"call_paths ({len(paths)} paths)")
+    if not dump.keeps_programs or not len(w):
+        return errors
+    progs = dump.records["programs"]
+    owner = programs_at(w["nu"], w["start"], progs)
+    found = ~np.asarray(owner.is_null())
+    if not dump.partial and dump.complete and (~found).any():
+        i = int(np.flatnonzero(~found)[0])
+        errors.append(f"waits: {int((~found).sum())} waits with no program on their node, "
+                      f"first node {int(w['nu'][i])} at {int(w['start'][i])}")
+    images = dump.manifest.get("images") or []
+    progs = progs[np.lexsort((progs["start"], progs["nu"]))]
+    image, image_null = optional_field(progs, "image")
+    row = np.asarray(owner.fill_null(0)).astype(np.int64)
+    if not len(progs):
+        return errors
+    has_image = found & ~image_null[row]
+    k = np.where(has_image, np.minimum(image[row], len(images)), len(images))
+    size = np.array([x["bytes"] for x in images] + [0], dtype=np.int64)[k]
+    base = np.array([x.get("base", 0) for x in images] + [0], dtype=np.int64)[k]
+    pc, pc_null = nullable(w, "pc")
+    at = pc.astype(np.int64)
+    bad = found & (pc_null | ~has_image | (at < base) | (at >= base + size))
+    if bad.any():
+        i = int(np.flatnonzero(bad)[0])
+        errors.append(f"waits: {int(bad.sum())} pcs not in the image of their program, first "
+                      f"on node {int(w['nu'][i])} at {int(w['start'][i])}: pc "
+                      f"{'null' if pc_null[i] else hex(int(pc[i]))}, image of {int(size[i])} B "
+                      f"at {int(base[i]):#x}")
+    return errors
+
+
 def check_program_owners(ch: Charges) -> list[str]:
     """Every program owner (raw 1.6: 0x80000000 | spawn, or the root reference) names a
     program of programs.bin."""
@@ -263,7 +453,10 @@ def gid_refs(dump: RawDump, ch: Charges) -> list[tuple[str, np.ndarray]]:
     for label, rec, field in (("chunks.gid", r["chunks"], "gid"),
                               ("deps.consumer", r["deps"], "consumer"),
                               ("deps.producer", r["deps"], "producer"),
-                              ("programs.spawn", r["programs"], "spawn")):
+                              ("programs.spawn", r["programs"], "spawn"),
+                              ("descs.gid", r["descs"], "gid"),
+                              ("blocks.gid", r["blocks"], "gid"),
+                              ("waits.producer", r["waits"], "producer")):
         values, null = nullable(rec, field)
         refs.append((label, values[~null].astype(np.int64)))
     refs.append(("charges.gid", ch.gid[~ch.gid_null].astype(np.int64)))
@@ -271,7 +464,8 @@ def gid_refs(dump: RawDump, ch: Charges) -> list[tuple[str, np.ndarray]]:
 
 
 def check_gid_refs(dump: RawDump, gids: np.ndarray, ch: Charges) -> list[str]:
-    """Every gid in chunks, deps, charges and programs.spawn has a task record."""
+    """Every gid in chunks, deps, charges, programs.spawn, descs, blocks and waits.producer
+    has a task record."""
     errors = []
     for label, values in gid_refs(dump, ch):
         missing = ~present(gids, values)

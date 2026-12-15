@@ -26,7 +26,7 @@ from r2t import checks, dims, facts, schema, sources, timeline
 from r2t.rawdump import FormatError, RawDump, load, nullable
 from r2t.views import views_sql
 
-FORMAT_VERSION = (1, 14)
+FORMAT_VERSION = (1, 15)
 # Row groups of trace-format 4.2; bins (not specified there) in groups of 524288 rows, so
 # that a reader can decode them in parallel.
 ROW_GROUPS = {"tasks": 131072, "chunks": 524288, "deps": 524288, "bins": 524288,
@@ -41,7 +41,7 @@ def end_time_of(dump: RawDump) -> int:
     latest = [0]
     for rec, fields in ((r["tasks"], facts.TASK_TIMES), (r["chunks"], ("end",)),
                         (r["deps"], ("resolved",)), (r["programs"], ("end",)),
-                        (r["marks"], ("time",))):
+                        (r["marks"], ("time",)), (r["waits"], ("start", "end"))):
         for f in fields:
             values, null = nullable(rec, f)
             if (~null).any():
@@ -126,6 +126,9 @@ def convert(raw_dir: Path, out: Path, stats: dict | None,
     tables["marks"] = facts.marks_table(rec["marks"], dump.strings)
     tables["phases"] = facts.phases_table(dump.summary)
     tables["entries"] = facts.entries_table(rec["entries"])
+    tables["descs"] = facts.descs_table(rec["descs"])
+    tables["blocks"] = facts.blocks_table(rec["blocks"])
+    tables["waits"] = facts.waits_table(rec["waits"], rec["programs"])
     width, origin, bin_count = timeline.bin_grid(lo, hi)
     tables["bins"] = timeline.bins(ch, width, origin, bin_count, window)
     tables["usage"] = timeline.usage_table(ch, block)
@@ -135,6 +138,11 @@ def convert(raw_dir: Path, out: Path, stats: dict | None,
         print(f"warning: {w}", file=sys.stderr)
     if tuple(dump.manifest.get("version", (1, 0))) >= (1, 10) and not dump.keeps_programs:
         print(f"note: {raw_dir}: no program records (filters); program and image checks skipped",
+              file=sys.stderr)
+    n_tasks, n_waits, n_charges = checks.orphans(dump, ch)
+    if n_tasks or n_waits or n_charges:
+        print(f"note: {raw_dir}: incomplete dump: {n_tasks} tasks, {n_waits} waits and "
+              f"{n_charges} charges have no program record; their checks skipped",
               file=sys.stderr)
     for name, nbytes in dump.dropped_bytes.items():
         print(f"warning: {name}: dropped a partial last record of {nbytes} bytes",
@@ -157,6 +165,11 @@ def convert(raw_dir: Path, out: Path, stats: dict | None,
                    "dropped_bytes": dump.dropped_bytes, "absent_records": dump.absent},
         "end_time": end_time,
         "label": m.get("label", {}),
+        # raw 1.13: how to read descs.args (desc_fields per opcode name) and blocks.data of
+        # kind 0 (the Muon kernel registry); null before
+        "descriptor_abi": m.get("descriptor_abi"),
+        "desc_fields": m.get("desc_fields"),
+        "kernels": m.get("kernels"),
         "bins": {"width": width, "count": bin_count, "origin": origin},
         "charge_block_span": block_span,
         "charge_blocks": blocks,
