@@ -1,9 +1,9 @@
 // Column tables in memory: typed arrays per column (see parquet/decode.ts for the types
 // and null values).
-import { isDict, type Column, type DictColumn } from './parquet/decode'
+import { bytesAt, isBytes, isDict, type BytesColumn, type Column, type DictColumn, type NumColumn } from './parquet/decode'
 
-export type { Column, DictColumn }
-export { isDict }
+export type { BytesColumn, Column, DictColumn, NumColumn }
+export { bytesAt, isBytes, isDict }
 
 export interface Table {
   rows: number
@@ -23,14 +23,15 @@ export function concatParts(parts: Record<string, Column>[]): Table {
 }
 
 export function columnLength(c: Column): number {
-  return isDict(c) ? c.codes.length : c.length
+  return isDict(c) ? c.codes.length : isBytes(c) ? c.offsets.length - 1 : c.length
 }
 
 function concatColumn(pieces: Column[]): Column {
   if (isDict(pieces[0])) return concatDict(pieces as DictColumn[])
-  const typed = pieces as Exclude<Column, DictColumn>[]
+  if (isBytes(pieces[0])) return concatBytes(pieces as BytesColumn[])
+  const typed = pieces as NumColumn[]
   const n = typed.reduce((a, p) => a + p.length, 0)
-  const Ctor = typed[0].constructor as new (n: number) => Exclude<Column, DictColumn>
+  const Ctor = typed[0].constructor as new (n: number) => NumColumn
   const out = new Ctor(n)
   let o = 0
   for (const p of typed) {
@@ -38,6 +39,20 @@ function concatColumn(pieces: Column[]): Column {
     o += p.length
   }
   return out
+}
+
+function concatBytes(pieces: BytesColumn[]): BytesColumn {
+  const rows = pieces.reduce((a, p) => a + p.offsets.length - 1, 0)
+  const offsets = new Int32Array(rows + 1)
+  const data = new Uint8Array(pieces.reduce((a, p) => a + p.data.length, 0))
+  let r = 0
+  for (const p of pieces) {
+    const base = offsets[r]
+    data.set(p.data, base)
+    for (let i = 1; i < p.offsets.length; i++) offsets[r + i] = base + p.offsets[i]
+    r += p.offsets.length - 1
+  }
+  return { kind: 'bytes', offsets, data }
 }
 
 function concatDict(pieces: DictColumn[]): DictColumn {
@@ -71,6 +86,7 @@ export function toRows(t: Table): Record<string, number | string | null>[] {
     for (const name of names) {
       const c = t.cols[name]
       if (isDict(c)) row[name] = c.codes[i] < 0 ? null : c.dict[c.codes[i]]
+      else if (isBytes(c)) row[name] = hexOf(bytesAt(c, i))
       else {
         const v = c[i]
         const isNull = c instanceof Int32Array ? v === -1 : c instanceof Uint8Array ? v === 255 : Number.isNaN(v)
@@ -80,4 +96,11 @@ export function toRows(t: Table): Record<string, number | string | null>[] {
     rows.push(row)
   }
   return rows
+}
+
+/** Bytes as lowercase hex, two digits per byte. */
+export function hexOf(b: Uint8Array): string {
+  let s = ''
+  for (let i = 0; i < b.length; i++) s += (b[i] < 16 ? '0' : '') + b[i].toString(16)
+  return s
 }

@@ -6,7 +6,9 @@
 //   INT64, DOUBLE -> Float64Array (NaN)    INT32 -> Int32Array (-1)
 //   INT32 unsigned (isUnsigned32) -> Float64Array (NaN): its values >>> 0
 //   FLOAT -> Float32Array (NaN)            BOOLEAN -> Uint8Array (255)
-//   BYTE_ARRAY -> DictColumn {codes (-1), dict}
+//   BYTE_ARRAY strings -> DictColumn {codes (-1), dict}
+//   BYTE_ARRAY without a string annotation (BLOB, processed 1.15) -> BytesColumn {offsets,
+//     data}: row i is data[offsets[i], offsets[i + 1]); a null row is empty
 // INT64 values are Numbers: exact below 2^53 (times, ids, amounts; not the raw label).
 // The decode loops use Number arithmetic, not BigInt. Each loop is written for one array
 // type, so that V8 keeps it monomorphic. Anything else throws Unsupported, and the caller
@@ -20,8 +22,13 @@ export interface DictColumn {
   codes: Int32Array
   dict: string[]
 }
+export interface BytesColumn {
+  kind: 'bytes'
+  offsets: Int32Array
+  data: Uint8Array
+}
 export type NumColumn = Float64Array | Int32Array | Float32Array | Uint8Array
-export type Column = NumColumn | DictColumn
+export type Column = NumColumn | DictColumn | BytesColumn
 export type Zstd = (input: Uint8Array, size: number) => Uint8Array
 
 export class Unsupported extends Error {}
@@ -39,6 +46,15 @@ const TEXT = new TextDecoder()
 
 export function isDict(c: Column): c is DictColumn {
   return (c as DictColumn).kind === 'dict'
+}
+
+export function isBytes(c: Column): c is BytesColumn {
+  return (c as BytesColumn).kind === 'bytes'
+}
+
+/** The bytes of row i of a byte column (a view, not a copy). */
+export function bytesAt(c: BytesColumn, i: number): Uint8Array {
+  return c.data.subarray(c.offsets[i], c.offsets[i + 1])
 }
 
 /** Decodes the selected columns (all if null) of one row group. `buffer` holds the file
@@ -74,7 +90,7 @@ function decodeColumn(buffer: ArrayBuffer, base: number, chunk: ColumnChunk, el:
   const bytes = new Uint8Array(buffer, start - base, Number(md.total_compressed_size))
   const optional = el.repetition_type === 'OPTIONAL'
   if (el.repetition_type === 'REPEATED') throw new Unsupported('repeated column')
-  const sink = makeSink(md.type, rows, isUnsigned32(el))
+  const sink = makeSink(md.type, rows, isUnsigned32(el), isBinary(el))
   const r = new ByteReader(bytes)
   let row = 0
   while (row < rows && r.offset < bytes.length) {
@@ -170,14 +186,21 @@ export function isUnsigned32(el: SchemaElement): boolean {
   return el.converted_type === 'UINT_32' || (lt?.type === 'INTEGER' && !lt.isSigned) || UNSIGNED_COLUMNS.has(el.name)
 }
 
-function makeSink(type: string, rows: number, unsigned = false): Sink {
+/** A BYTE_ARRAY column without a string annotation: bytes, not text (BLOB). */
+export function isBinary(el: SchemaElement): boolean {
+  if (el.type !== 'BYTE_ARRAY') return false
+  const lt = el.logical_type?.type
+  return el.converted_type !== 'UTF8' && lt !== 'STRING' && lt !== 'ENUM' && lt !== 'JSON'
+}
+
+function makeSink(type: string, rows: number, unsigned = false, binary = false): Sink {
   switch (type) {
     case 'INT64': return new Int64Sink(rows)
     case 'INT32': return unsigned ? new Uint32Sink(rows) : new Int32Sink(rows)
     case 'FLOAT': return new Float32Sink(rows)
     case 'DOUBLE': return new Float64Sink(rows)
     case 'BOOLEAN': return new BoolSink(rows)
-    case 'BYTE_ARRAY': return new StringSink(rows)
+    case 'BYTE_ARRAY': return binary ? new BytesSink(rows) : new StringSink(rows)
     default: throw new Unsupported(`physical type ${type}`)
   }
 }
@@ -365,6 +388,50 @@ class StringSink implements Sink {
     else out.set(dense, row)
   }
   result(): Column { return { kind: 'dict', codes: this.codes, dict: this.dict } }
+}
+
+class BytesSink implements Sink {
+  lengths: Int32Array
+  pieces: Uint8Array[] = []      // per row (null rows: none), in row order
+  rowOf: number[] = []
+  pageDict: Uint8Array[] | null = null
+  constructor(rows: number) { this.lengths = new Int32Array(rows) }
+  static read(r: ByteReader): Uint8Array {
+    const len = r.view.getUint32(r.offset, true)
+    const b = r.bytes.subarray(r.offset + 4, r.offset + 4 + len)
+    r.offset += 4 + len
+    return b
+  }
+  dictionary(r: ByteReader, n: number): void {
+    this.pageDict = []
+    for (let i = 0; i < n; i++) this.pageDict.push(BytesSink.read(r))
+  }
+  page(p: Page, row: number): void {
+    const dense: Uint8Array[] = []
+    if (isDictEncoding(p.encoding)) {
+      const idx = dictIndices(p.values, p.end, p.present)
+      const d = this.pageDict
+      if (!d) throw new Unsupported('dictionary page missing')
+      for (let i = 0; i < idx.length; i++) dense.push(d[idx[i]])
+    } else if (p.encoding === ENC_PLAIN) {
+      for (let i = 0; i < p.present; i++) dense.push(BytesSink.read(p.values))
+    } else throw new Unsupported(`BYTE_ARRAY encoding ${p.encoding}`)
+    for (let i = 0, j = 0; i < p.count; i++) {
+      if (p.defs && !p.defs[i]) continue
+      const b = dense[j++]
+      this.lengths[row + i] = b.length
+      this.pieces.push(b)
+      this.rowOf.push(row + i)
+    }
+  }
+  result(): Column {
+    const n = this.lengths.length
+    const offsets = new Int32Array(n + 1)
+    for (let i = 0; i < n; i++) offsets[i + 1] = offsets[i] + this.lengths[i]
+    const data = new Uint8Array(offsets[n])
+    this.pieces.forEach((b, k) => data.set(b, offsets[this.rowOf[k]]))
+    return { kind: 'bytes', offsets, data }
+  }
 }
 
 function isDictEncoding(e: number): boolean {

@@ -3,7 +3,7 @@
 // arrays. A group is decoded with every column asked of it so far (null: all its columns);
 // the queries only read the columns (they never change them, and their results are new
 // arrays), and a view's copy is made before it leaves the worker.
-import { isDict, type Column } from './parquet/decode'
+import { isBytes, isDict, type Column } from './parquet/decode'
 
 /** The most bytes of decoded columns kept. */
 export const GROUP_CACHE_BYTES = 384 * 1024 * 1024
@@ -12,7 +12,8 @@ export const GROUP_CACHE_BYTES = 384 * 1024 * 1024
 export const CACHED_TABLES = new Set(['charges', 'usage'])
 
 /** The bytes of a column: its typed array (a dict column: its codes and its strings). */
-function columnBytes(c: Column): number {
+export function columnBytes(c: Column): number {
+  if (isBytes(c)) return c.offsets.byteLength + c.data.byteLength
   return isDict(c) ? c.codes.byteLength + c.dict.reduce((s, x) => s + 2 * x.length, 0) : c.byteLength
 }
 

@@ -1,5 +1,5 @@
 // Task labels from the label field columns, in the manifest's label format.
-import { isDict, type Column, type DictColumn } from './columns'
+import { isDict, type Column, type DictColumn, type NumColumn } from './columns'
 import type { WorkerPool } from './pool'
 import type { Trace } from './trace'
 import { versionText } from '../ui/format'
@@ -19,7 +19,7 @@ function displayFormat(trace: Trace): string {
     const col = c[field.name]
     if (!col || rows === 0) continue
     // One value in every task with a label (NULL: no label, ignored); at least one value.
-    const at = (i: number) => (isDict(col) ? col.codes[i] : col[i])
+    const at = (i: number) => (isDict(col) ? col.codes[i] : (col as NumColumn)[i])
     const isNull = (v: number) => v === -1 || v !== v
     let first: number | null = null
     let same = true
@@ -56,7 +56,7 @@ export function taskLabel(trace: Trace, task: number): string | null {
       if (code < 0) missing = true
       return code < 0 ? '' : col.dict[code]
     }
-    const v = col[task]
+    const v = (col as NumColumn)[task]
     if ((col instanceof Int32Array && v === -1) || v !== v) missing = true
     return String(v)
   })

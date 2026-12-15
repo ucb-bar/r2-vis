@@ -3,7 +3,7 @@
 // same name whose image has the same sha256 (no sha256 in the map: the same bytes, an
 // unverified link). Its tasks are placed at their items by pc and call path, or by call
 // order (placement.ts).
-import { isDict, type DictColumn } from '../data/columns'
+import { isDict, type DictColumn, type Table } from '../data/columns'
 import type { Trace } from '../data/trace'
 import { CallOrderPlacer, closureOf, ProgramPlacer } from './placement'
 import { itemPcs, programIndex, taskPcs, type Node, type SourceMap } from './srcmap'
@@ -195,6 +195,38 @@ export class SourceLink {
 
   private key(mp: MapProgram): string {
     return `${mp.mi}:${mp.pi}`
+  }
+
+  /** per item: the rows of the waits table placed at it (by program, call path and pc, as
+   * tasks; processed 1.15), built on first use */
+  private waitRows: Map<Node, number[]> | null = null
+  private waitTable: Table | null = null
+
+  /** The rows of `waits` placed at an item (a wait item of a map program). */
+  waitsOf(waits: Table, n: Node): number[] {
+    if (this.waitTable !== waits || !this.waitRows) {
+      this.waitTable = waits
+      this.waitRows = new Map()
+      const pc = waits.cols.pc as Int32Array
+      const prog = waits.cols.program as Int32Array
+      const path = waits.cols.call_path as Int32Array | undefined
+      const paths = this.trace.callPaths
+      for (let r = 0; r < waits.rows; r++) {
+        if (pc[r] < 0 || prog[r] < 0) continue
+        const inst = this.instance[prog[r]]
+        if (!inst) continue
+        const k = this.key(inst.mp)
+        let placer = this.placers.get(k)
+        if (!placer) { placer = new ProgramPlacer(this.maps[inst.mp.mi].map.programs[inst.mp.pi]); this.placers.set(k, placer) }
+        const cp = path ? path[r] : -1
+        const node = placer.place(cp >= 0 ? paths[cp] ?? null : null, pc[r]).node
+        if (!node) continue
+        const list = this.waitRows.get(node)
+        if (list) list.push(r)
+        else this.waitRows.set(node, [r])
+      }
+    }
+    return this.waitRows.get(n) ?? []
   }
 
   /** The map program of a program instance (programs row); null if no loaded map holds it. */

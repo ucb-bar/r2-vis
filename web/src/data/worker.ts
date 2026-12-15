@@ -1,7 +1,7 @@
 // Decode worker: decodes one row group of one Parquet file per request, and builds the
 // derived structures (derive.ts). Results go back as transferable typed arrays.
 import type { FileMetaData } from 'hyparquet'
-import { decodeRowGroup, isDict, Unsupported, type Column, type NumColumn } from './parquet/decode'
+import { decodeRowGroup, isBytes, isDict, Unsupported, type Column, type NumColumn } from './parquet/decode'
 import { readFooter, rowGroupRange } from './parquet/footer'
 import { readRange, resetWhole, type TraceFile } from './tracefile'
 import { zstdDecoder } from './parquet/zstd'
@@ -78,7 +78,8 @@ const readGroup = async (name: string, file: TraceFile, group: number, columns: 
 /** A copy of decoded columns (the cache keeps its own; the reply's buffers are transferred). */
 function copyColumns(cols: Record<string, Column>): Record<string, Column> {
   const out: Record<string, Column> = {}
-  for (const [k, c] of Object.entries(cols)) out[k] = isDict(c) ? { ...c, codes: c.codes.slice() } : c.slice()
+  for (const [k, c] of Object.entries(cols)) out[k] = isDict(c) ? { ...c, codes: c.codes.slice() }
+    : isBytes(c) ? { ...c, offsets: c.offsets.slice(), data: c.data.slice() } : c.slice()
   return out
 }
 

@@ -3,7 +3,7 @@
 // The renderer holds the view state; Timeline.tsx turns input into calls on it.
 import type { Attribution, AttributionRequest, AttributionScope, OwnerGroup, Usage, UsageRequest } from '../data/attribution'
 import type { ChargeCache, ChargeGroup } from '../data/charges'
-import { isDict } from '../data/columns'
+import { isBytes, isDict } from '../data/columns'
 import { enumSchema, taskLabel, taskName } from '../data/labels'
 import { programSpans, type ProgramSpan } from '../data/programs'
 import { ATTRIBUTION_WORKER, type WorkerPool } from '../data/pool'
@@ -2012,7 +2012,7 @@ export class TimelineRenderer {
     const c = this.trace.facts.tasks.cols
     const num_ = (name: string): number | null => {
       const col = c[name]
-      if (!col || isDict(col)) return null
+      if (!col || isDict(col) || isBytes(col)) return null
       const v = col[task]
       return col instanceof Int32Array ? (v === -1 ? null : v) : v === v ? v : null
     }

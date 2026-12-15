@@ -1,6 +1,9 @@
-// The source map of a kernel crate (r2-toolchain docs/source-map.md, versions 1 and 2): its
-// programs as item trees (version 2: the program function, then its helpers), the per-trip values of items inside loops and closures, and the
-// links from dependency and wait keys to the invokes whose destination holds them.
+// The source map of a kernel crate (r2-toolchain docs/source-map.md, versions 1 to 3): its
+// programs as item trees (version 2: the program function, then its helpers), the per-trip
+// values of items inside loops and closures (versions 1 and 2), the argument struct layouts
+// (version 3), and the links from dependency and wait keys to the invokes whose destination
+// holds them.
+import type { Types } from './structs'
 
 /** A per-trip value: a plain value, one list per loop or closure level (null: a trip in
  * which the item did not run), or an affine sequence. */
@@ -87,17 +90,21 @@ export interface Program {
   /** the argument values of the dry run come from the first start of this program: the
    * starting program and the pc of its spawn */
   args_from?: { program: string; pc: string }
+  /** version 3: the argument struct of the program (a name in the map's `types`) */
+  args?: { type: string; bytes: number }
   notes?: string[]
 }
 
 export interface SourceMap {
   format: 'r2-srcmap'
-  version: 1 | 2
+  version: 1 | 2 | 3
   config: string
   granule?: number
   files: { path: string; text: string }[]
   /** the Muon kernel registry that the build used (source-map.md "Muon kernels") */
   kernels?: Kernel[]
+  /** version 3: the struct layouts of the programs' arguments (by DWARF name) */
+  types?: Types
   programs: Program[]
 }
 
@@ -124,9 +131,10 @@ export function isMapFile(file: string): boolean {
 }
 
 /** The versions of the format this viewer reads. */
-export const MAP_VERSIONS = [1, 2]
+export const MAP_VERSIONS = [1, 2, 3]
 
-/** Reads a source map of version 1 or 2. */
+/** Reads a source map of version 1, 2 or 3. Version 3 items are static (no values of a dry
+ * run: no trips, pe, pc, uncertain, args_from or call_lines); the run gives the values. */
 export function parseSourceMap(text: string, name: string): SourceMap {
   let m: Partial<SourceMap>
   try {
@@ -135,9 +143,24 @@ export function parseSourceMap(text: string, name: string): SourceMap {
     throw new Error(`${name}: not JSON (${(err as Error).message})`)
   }
   if (m.format !== 'r2-srcmap') throw new Error(`${name}: not a source map (format ${JSON.stringify(m.format)})`)
-  if (!MAP_VERSIONS.includes(m.version as number)) throw new Error(`${name}: source map version ${JSON.stringify(m.version)}; this viewer reads versions ${MAP_VERSIONS.join(' and ')}`)
+  if (!MAP_VERSIONS.includes(m.version as number)) throw new Error(`${name}: source map version ${JSON.stringify(m.version)}; this viewer reads versions ${MAP_VERSIONS.join(', ')}`)
   if (!Array.isArray(m.files) || !Array.isArray(m.programs)) throw new Error(`${name}: source map without files or programs`)
+  if (m.version === 3) for (const p of m.programs) p.items.forEach(staticFields)
   return m as SourceMap
+}
+
+/** Version 3 fields have expressions only: their value is null (the run gives it). */
+function staticFields(it: Item): void {
+  const fill = (f: Field | undefined) => { if (f && f.value === undefined) f.value = null }
+  if (it.descriptor) {
+    fill(it.descriptor.dst)
+    it.descriptor.deps.forEach(fill)
+    Object.values(it.descriptor.args).forEach(fill)
+  }
+  Object.values(it.child_args ?? {}).forEach(fill)
+  Object.values(it.kernel_args ?? {}).forEach(fill)
+  fill(it.key)
+  it.children?.forEach(staticFields)
 }
 
 // ---- items ---------------------------------------------------------------------------------

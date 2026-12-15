@@ -1,6 +1,7 @@
 // Charges row groups on demand (trace-format Section 8): the groups of a time window,
 // decoded in the worker pool and kept in an LRU cache bounded by bytes.
 import type { Column, Table } from './columns'
+import { columnBytes } from './groupcache'
 import type { ChargeBlock } from './manifest'
 import type { Trace } from './trace'
 
@@ -107,6 +108,6 @@ export class ChargeCache {
 function toGroup(block: ChargeBlock, cols: Record<string, Column>): ChargeGroup {
   const { __from, __to, __maxSpan, ...data } = cols
   const table: Table = { rows: (data.start as Float64Array).length, cols: data }
-  const bytes = Object.values(cols).reduce((a, c) => a + ('codes' in c ? c.codes.byteLength : c.byteLength), 0)
+  const bytes = Object.values(cols).reduce((a, c) => a + columnBytes(c), 0)
   return { block, table, bytes, from: __from as Int32Array, to: __to as Int32Array, maxSpan: __maxSpan as Float64Array }
 }

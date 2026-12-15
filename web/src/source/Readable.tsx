@@ -9,10 +9,12 @@ import { SOURCE_OP_SLOT } from '../timeline/colors'
 import { count, versionText } from '../ui/format'
 import type { MapProgram, Producer, TaskGroup } from './links'
 import { address, code, ranTrips, tokenSpans, tripsButton, tripTable, unknownValue, type Hover } from './parts'
+import type { RunView, SpawnRun } from './runvalues'
 import type { Token } from './rust'
+import type { FieldRow } from './structs'
 import {
   f32Of, firstValue, flagsOf, isPerTrip, kernelOf, mapTrips, seenCalls, tripEntries, type DepIndex, type DepLink, type Field,
-  type Kernel, type Node, type Program, type Trips,
+  type Item, type Kernel, type Node, type Program, type Trips,
 } from './srcmap'
 
 /** The color of an op (the timeline's opcode colors, plus join and spawn). */
@@ -38,6 +40,10 @@ export interface CardLinks {
   /** the program has tasks in the trace (it ran) */
   programRan: boolean
 }
+
+/** The versions of a run range text (runvalues.ts rangeText of versions: plain numbers) as
+ * epoch and count ("e17 v16 … e17 v20 (5 values)"). */
+const withVersionWords = (text: string) => text.replace(/(?<![\w.×])(\d+)(?= ×| …| \(|\)|,|$)/g, (_, v: string) => versionText(Number(v)))
 
 /** "1 task", "12k tasks". */
 const tasksLabel = (n: number) => `${count(n)} ${n === 1 ? 'task' : 'tasks'}`
@@ -108,6 +114,9 @@ export interface ReadableProps {
   /** a producer's card (in this program or another) */
   onProducer: (p: Producer) => void
   links: CardLinks | null
+  /** the run values of the cards (a trace with descs and waits, its program matched); null:
+   * the map's values */
+  run?: RunView | null
   /** the calls, invokes and waits made in inlined functions at a line of a file (their
    * markers; srcmap.ts inlinedItemsOf) */
   inlined: (file: number, line: number) => Node[]
@@ -133,6 +142,8 @@ export const regionKey = (n: Node) => `r:${n.id}`
 
 export function Readable(p: ReadableProps) {
   const { lines, file, deps, isOpen, toggle, hover, clear } = p
+  /** An item as the card shows it: with the run's values, else the map's. */
+  const itemOf = (n: Node): Item => p.run?.item(n) ?? n.item
   const text = (l: number) => lines[l - 1]
   const indentOf = (l: number) => {
     const raw = (text(l) ?? []).map((t) => t.text).join('')
@@ -217,6 +228,7 @@ export function Readable(p: ReadableProps) {
   /** the item whose fields are rendered (its keys resolve to producers in its own loops) */
   let current: Node | undefined
   const tripLabel = (level: number, i: number): string => {
+    if (p.run && current) return p.run.taskLabel(current, i)
     const lv = levels[level]
     const line = lv?.item.call_lines?.[i]
     return lv?.item.kind === 'closure' && line !== undefined && line !== null ? `call ${i} · line ${line}` : String(i)
@@ -281,7 +293,7 @@ export function Readable(p: ReadableProps) {
 
   // ---- items -------------------------------------------------------------------------------
   const badges = (n: Node): ReactNode[] => {
-    const it = n.item
+    const it = itemOf(n)
     const out: ReactNode[] = []
     if (it.untracked) out.push(<span key="u" className="badge">untracked</span>)
     if (it.uncertain) out.push(<span key="c" className="badge warn">uncertain</span>)
@@ -289,7 +301,7 @@ export function Readable(p: ReadableProps) {
     // invoke of a program that ran (its tasks are in the trace, this invoke's are not); else
     // (a wait: the trace has nothing that ties a wait to its item; no trace) the dry run
     // alone says nothing of it.
-    if ((it.kind === 'invoke' || it.kind === 'wait') && it.pc === null && !p.links?.tasks(n).length) {
+    if ((it.kind === 'invoke' || it.kind === 'wait') && it.pc === null && !p.links?.tasks(n).length && !p.run?.waits(n)) {
       if (it.kind === 'invoke' && p.links?.programRan) out.push(<span key="n" className="badge muted">not reached</span>)
       else {
         out.push(
@@ -379,7 +391,8 @@ export function Readable(p: ReadableProps) {
    * their ops and PE kinds (with task counts when there is more than one), marked "from
    * trace". */
   const opHead = (n: Node): ReactNode => {
-    if (n.item.op || !p.links) return opChip(n.item.op)
+    const op = itemOf(n).op
+    if (op || !p.links) return opChip(op)
     const ops = p.links.opsOf(n)
     if (!ops.length) return opChip(null)
     return (
@@ -413,7 +426,7 @@ export function Readable(p: ReadableProps) {
    * with the names of its set bits, "—" for a field past args_bytes; an item the dry run did
    * not reach shows the expressions alone. */
   const kernelArgs = (fields: ReactNode[], n: Node) => {
-    const it = n.item
+    const it = itemOf(n)
     const entries = Object.entries(it.kernel_args ?? {})
     if (!entries.length) return
     const d = it.descriptor
@@ -433,7 +446,8 @@ export function Readable(p: ReadableProps) {
       </div>,
     )
     if (!open) return
-    const reached = it.pc !== null
+    // version 3 has no dry run (no pc): an empty value shows the expression alone
+    const reached = it.pc !== null && it.pc !== undefined
     for (const [k, f] of entries) {
       const def = kernel?.fields.find((x) => x.name === k)
       const shown: Field = def?.type === 'f32' ? { ...f, value: mapTrips(f.value, f32Of) }
@@ -446,10 +460,108 @@ export function Readable(p: ReadableProps) {
     }
   }
 
+  /** A wait item's waits in the run: their count, the stall (cycles from the wait to its
+   * release, summed) and the open ones; the producers' tasks (a click puts them into the
+   * focus). */
+  const waitRun = (n: Node): ReactNode => {
+    const w = p.run?.waits(n)
+    if (!w) return null
+    return (
+      <span className="src-times">
+        {count(w.count)} {w.count === 1 ? 'wait' : 'waits'} · stall {count(w.stall)} cycles{w.open ? ` · ${count(w.open)} open` : ''}
+        {w.producers.length > 0 && (
+          <button className="link rd-producer" onClick={(e) => { e.stopPropagation(); p.focus({ tasks: w.producers }, e.shiftKey) }}>
+            ← producers · {tasksLabel(w.producers.length)}
+          </button>
+        )}
+      </span>
+    )
+  }
+
+  /** A spawn's argument structs from the run (spawn_args), one fold per started program
+   * (`k`: the group's index when there are several): the struct's fields by the map's
+   * layout (version 3), its single field (version 2 with one field), or 8-byte hex words;
+   * nested structs and arrays fold, an array past 16 elements folds the rest; a field past
+   * the bytes in the trace shows "—". A top-level field shows the map's expression. */
+  const spawnArgs = (fields: ReactNode[], n: Node, it: Item, s: SpawnRun, k: number | null) => {
+    // a group of a spawn that started several programs has keys of its own
+    const gk = k === null ? '' : `#${k}`
+    const program = s.program ?? it.program ?? null
+    // the map's expressions belong to the map's program
+    const exprs = !it.program || program === it.program
+    const open = isOpen(`g:${n.id}${gk}`, false)
+    const how = s.how === 'hex' ? 'hex words' : s.how === 'single' ? 'one field' : 'by type'
+    fields.push(
+      <div key={`${n.id}|child${gk}`} className="rd-field">
+        <span className="rd-name"><button className="rd-fold" onClick={(e) => { e.stopPropagation(); toggle(`g:${n.id}${gk}`, false) }}>{open ? '▾' : '▸'}</button>
+          child arguments ({program ?? 'the program'})</span>
+        <span className="rd-eq" /><span className="rd-value rd-dim">{s.size} B{s.stored !== null ? ` (first ${s.stored} B in the trace)` : ''} · {how}{s.tasks > 1 || k !== null ? ` · ${tasksLabel(s.tasks)}` : ''}</span>
+      </div>,
+    )
+    if (!open) return
+    const rowsOf = (rows: FieldRow[], path: string, depth: number) => {
+      for (const r of rows) {
+        const key = `${n.id}|sa${gk}.${path}${r.name}`
+        const nested = r.children !== undefined
+        const fold = `G:${key}`
+        const folded = nested && !isOpen(fold, false)
+        const expr = depth === 0 && exprs ? it.child_args?.[r.name]?.expr ?? null : null
+        const f: Field = { expr, value: r.value }
+        const val = nested
+          ? <span className="rd-dim">{r.type}</span>
+          : r.value === null ? <span className="src-unknown">—</span> : value(f, `t:${key}`)
+        const name = (
+          <span style={depth ? { paddingLeft: `${depth * 2}ch` } : undefined}>
+            {nested && <button className="rd-fold" onClick={(e) => { e.stopPropagation(); toggle(fold, false) }}>{folded ? '▸' : '▾'}</button>}
+            {r.name}
+          </span>
+        )
+        fields.push(
+          <div key={key} className="rd-field">
+            <span className="rd-name" onMouseLeave={clear}
+              onMouseEnter={(e) => hover(e, { title: r.name, sections: [{ kind: 'note', text: `${r.type}, offset ${r.offset}, ${r.bytes} B${r.meaning ? `: ${r.meaning}` : ''}` }] })}>{name}</span>
+            <span className="rd-eq">=</span>
+            <span className="rd-value">{expr !== null && <><span className="rd-kexpr">{code(expr)}</span><span className="rd-karrow"> → </span></>}{val}</span>
+          </div>,
+        )
+        if (nested && !folded) {
+          rowsOf(r.children ?? [], `${path}${r.name}.`, depth + 1)
+          if (r.hidden?.length) {
+            const more = `H:${key}`
+            const shown = isOpen(more, false)
+            fields.push(
+              <div key={`${key}|more`} className="rd-field">
+                <span className="rd-name" style={{ paddingLeft: `${(depth + 1) * 2}ch` }}>
+                  <button className="rd-fold" onClick={(e) => { e.stopPropagation(); toggle(more, false) }}>{shown ? '▾' : '▸'}</button>
+                  {count(r.hidden.length)} more
+                </span>
+                <span className="rd-eq" /><span className="rd-value" />
+              </div>,
+            )
+            if (shown) rowsOf(r.hidden, `${path}${r.name}.`, depth + 1)
+          }
+        }
+      }
+    }
+    rowsOf(s.rows, '', 0)
+    if (s.hidden.length) {
+      const more = `H:${n.id}|sa${gk}`
+      const shown = isOpen(more, false)
+      fields.push(
+        <div key={`${n.id}|sa${gk}|more`} className="rd-field">
+          <span className="rd-name"><button className="rd-fold" onClick={(e) => { e.stopPropagation(); toggle(more, false) }}>{shown ? '▾' : '▸'}</button>
+            {count(s.hidden.reduce((a, r) => a + r.bytes, 0))} B more</span>
+          <span className="rd-eq" /><span className="rd-value" />
+        </div>,
+      )
+      if (shown) rowsOf(s.hidden, '', 0)
+    }
+  }
+
   /** An invoke's card; `grouped`: one of several items of a statement, whose lines are drawn
    * once above the cards (its source toggle then shows the head only). */
   const card = (n: Node, grouped = false) => {
-    const it = n.item
+    const it = itemOf(n)
     levels = n.levels
     current = n
     const [a, b] = it.lines
@@ -470,7 +582,8 @@ export function Readable(p: ReadableProps) {
         const known = isPerTrip(v) ? tripEntries<number>(v).some((e) => e.value !== null) : v !== null
         // An unknown version (a range of another node: its owner assigns it) has no code.
         fieldLines(fields, 'version', null, `${n.id}|version`,
-          known ? <>{isPerTrip(v) ? perTrip(mapTrips(v, versionText)) : versionText(v as number)}</> : <span className="src-unknown">?</span>)
+          known ? <>{isPerTrip(v) ? perTrip(mapTrips(v, versionText))
+            : typeof v === 'string' ? withVersionWords(v) : versionText(v as number)}</> : <span className="src-unknown">?</span>)
       }
       // an item that the dry run never reached and whose build knows nothing of it (version 2:
       // op null): no dst row
@@ -519,9 +632,12 @@ export function Readable(p: ReadableProps) {
       }
       kernelArgs(fields, n)
     }
-    // A spawn: the started program's arguments, by field of its args struct.
+    // A spawn: the started program's arguments, by field of its args struct; from the run's
+    // bytes when the trace has them.
     const childArgs = Object.entries(it.child_args ?? {})
-    if (childArgs.length) {
+    const spawn = p.run?.spawn(n) ?? null
+    if (spawn) spawn.forEach((g, k) => spawnArgs(fields, n, it, g, spawn.length > 1 ? k : null))
+    else if (childArgs.length) {
       const open = isOpen(`g:${n.id}`, false)
       fields.push(
         <div key={`${n.id}|child`} className="rd-field">
@@ -552,7 +668,7 @@ export function Readable(p: ReadableProps) {
   }
 
   const wait = (n: Node, grouped = false) => {
-    const it = n.item
+    const it = itemOf(n)
     const [a, b] = it.lines
     const raw = isOpen(`c:${n.id}`, false)
     const indent = indentOf(a)
@@ -574,6 +690,7 @@ export function Readable(p: ReadableProps) {
         {k && !fence && firstStatic(k)}
         {badges(n)}
         {taskCount(n)}
+        {waitRun(n)}
         {frameChain(n, false)}
         <span className="spacer" />
         {sourceToggle(n, false)}

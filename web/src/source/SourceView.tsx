@@ -18,8 +18,9 @@ import { Tooltip, tipPlace, type TipContent } from '../ui/Tooltip'
 import { itemPcs, linkFor, programIndex, taskSource, type LoadedMap, type MapProgram, type Producer } from './links'
 import { tokenSpans } from './parts'
 import { InlinedMarker, opColor, Readable, regionKey, type CardLinks } from './Readable'
+import { RunData, spawnView, staticItem, waitView, type RunView, type WaitsView } from './runvalues'
 import { tokenizeRust, type Token } from './rust'
-import { DepIndex, inlinedItemsOf, innermostAt, programFiles, type Node, type SourceMap } from './srcmap'
+import { DepIndex, inlinedItemsOf, innermostAt, programFiles, type Item, type Kernel, type Node, type SourceMap } from './srcmap'
 
 interface Props {
   maps: LoadedMap[]
@@ -115,6 +116,62 @@ export function SourceView({ maps, error, onOpen, trace, store, request }: Props
     return { tasks: (n) => link.tasksOf(mp, n), producers: (n, k) => link.producersOf(mp, n, k), groups: (n) => link.groupsOf(mp, n),
       viaCall: (n) => link.tasksViaCall(n), callee: (n) => link.callee(mp, n), region: (l) => link.regionAt(mp, l), opsOf, programRan }
   }, [link, mp?.mi, mp?.pi, linked, trace, index])
+
+  // The run tables of the trace (descs, blocks, waits, spawn_args, the tasks' destinations),
+  // read when the Source view first shows it.
+  const [runData, setRunData] = useState<RunData | null>(null)
+  useEffect(() => {
+    setRunData(null)
+    if (!trace) return
+    let live = true
+    RunData.load(trace).then((rd) => { if (live) setRunData(rd) }, (err) => console.error('source: run values', err))
+    return () => { live = false }
+  }, [trace])
+  // The cards' run values: for a trace that records descs and waits and a matched program.
+  // An item with tasks (waits) shows theirs; one without shows the map's static part.
+  const runView = useMemo<RunView | null>(() => {
+    const rd = runData
+    if (!rd || rd.trace !== trace || !rd.recorded || !link || !mp || !linked || !map) return null
+    const items = new Map<Node, Item>()
+    const waits = new Map<Node, WaitsView | null>()
+    const gid = rd.trace.facts.tasks.cols.gid as Int32Array
+    const waitOf = (n: Node) => {
+      if (!waits.has(n)) waits.set(n, rd.waits ? waitView(rd, n.item, link.waitsOf(rd.waits, n)) : null)
+      return waits.get(n) ?? null
+    }
+    const item = (n: Node): Item => {
+      let it = items.get(n)
+      if (!it) {
+        if (n.item.kind === 'invoke') it = rd.runItem(n.item, link.tasksOf(mp, n))
+        else if (n.item.kind === 'wait') it = waitOf(n)?.item ?? staticItem(n.item)
+        else it = n.item
+        items.set(n, it)
+      }
+      return it
+    }
+    const argsType = (name: string | undefined) => map.programs.find((q) => q.program === name)?.args?.type
+    const spawns = new Map<Node, ReturnType<RunView['spawn']>>()
+    const spawn = (n: Node) => {
+      if (n.item.kind !== 'invoke' || !rd.hasSpawnBytes) return null
+      if (!spawns.has(n)) {
+        const typeOf = (name: string | null) => {
+          const type = argsType(name ?? item(n).program)
+          return map.types && type && map.types[type] ? { types: map.types, type } : null
+        }
+        spawns.set(n, spawnView(rd, n.item, link.tasksOf(mp, n), typeOf))
+      }
+      return spawns.get(n) ?? null
+    }
+    return {
+      item,
+      waits: (n) => (n.item.kind === 'wait' ? waitOf(n)?.run ?? null : null),
+      spawn,
+      taskLabel: (n, i) => (n.item.kind === 'wait' ? `wait ${i}` : `gid ${gid[link.tasksOf(mp, n)[i]] ?? '?'}`),
+    }
+  }, [runData, trace, link, mp?.mi, mp?.pi, linked, map])
+
+  // the trace's kernel registry (manifest, raw 1.13) names kernels when the map has none
+  const manifestKernels = (trace?.manifest as { kernels?: Kernel[] | null } | undefined)?.kernels ?? undefined
 
   const hover = (e: React.MouseEvent, content: TipContent | null) => {
     const r = host.current?.getBoundingClientRect()
@@ -359,9 +416,9 @@ export function SourceView({ maps, error, onOpen, trace, store, request }: Props
       {noItem && <div className="source-missing">{noItem}</div>}
       {mode === 'readable' ? (
         <div className="source-readable" ref={scroller}>
-          <Readable program={program} kernels={map?.kernels} roots={index.roots} lines={tokens[file] ?? []} file={file} deps={deps}
+          <Readable program={program} kernels={map?.kernels ?? manifestKernels} roots={index.roots} lines={tokens[file] ?? []} file={file} deps={deps}
             selected={focusIds.selected} highlight={focusIds.linked}
-            isOpen={isOpen} toggle={toggle} onSelect={select} onProducer={onProducer} links={cardLinks} inlined={inlined}
+            isOpen={isOpen} toggle={toggle} onSelect={select} onProducer={onProducer} links={cardLinks} run={runView} inlined={inlined}
             focus={toFocus} goProgram={goProgram} hover={hover} clear={clear}
             goLine={goLine} goFrame={goFrame} markLine={markLine?.key === pkey ? markLine.line : null} />
         </div>
