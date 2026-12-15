@@ -26,7 +26,7 @@ from r2t import checks, dims, facts, schema, sources, timeline
 from r2t.rawdump import FormatError, RawDump, load, nullable
 from r2t.views import views_sql
 
-FORMAT_VERSION = (1, 15)
+FORMAT_VERSION = (1, 16)
 # Row groups of trace-format 4.2; bins (not specified there) in groups of 524288 rows, so
 # that a reader can decode them in parallel.
 ROW_GROUPS = {"tasks": 131072, "chunks": 524288, "deps": 524288, "bins": 524288,
@@ -129,6 +129,8 @@ def convert(raw_dir: Path, out: Path, stats: dict | None,
     tables["descs"] = facts.descs_table(rec["descs"])
     tables["blocks"] = facts.blocks_table(rec["blocks"])
     tables["waits"] = facts.waits_table(rec["waits"], rec["programs"])
+    tables["spawn_args"] = facts.spawn_args_table(rec["spawn_args"],
+                                                  dump.blobs.get("spawn_args"))
     width, origin, bin_count = timeline.bin_grid(lo, hi)
     tables["bins"] = timeline.bins(ch, width, origin, bin_count, window)
     tables["usage"] = timeline.usage_table(ch, block)
@@ -147,6 +149,9 @@ def convert(raw_dir: Path, out: Path, stats: dict | None,
     for name, nbytes in dump.dropped_bytes.items():
         print(f"warning: {name}: dropped a partial last record of {nbytes} bytes",
               file=sys.stderr)
+    if dump.ended == "panic":
+        print(f"note: {raw_dir}: the run panicked at cycle {end_time}: "
+              f"{dump.summary.get('panic')}", file=sys.stderr)
 
     prepare_out(out)
     for name, tab in tables.items():
@@ -164,6 +169,10 @@ def convert(raw_dir: Path, out: Path, stats: dict | None,
                    "dangling": checks.dangling(dump, gids, ch),
                    "dropped_bytes": dump.dropped_bytes, "absent_records": dump.absent},
         "end_time": end_time,
+        # raw 1.14: how the run ended ("finished", "fatal", "panic"), and the panic message;
+        # null before 1.14 and for a dump without summary.json
+        "ended": dump.ended,
+        "panic": (dump.summary or {}).get("panic") if dump.ended == "panic" else None,
         "label": m.get("label", {}),
         # raw 1.13: how to read descs.args (desc_fields per opcode name) and blocks.data of
         # kind 0 (the Muon kernel registry); null before

@@ -16,6 +16,7 @@ body {
 }
 .header h1 { font-size: var(--font-size-l); margin: 0; font-weight: 600; }
 .header .meta { color: var(--color-ink-secondary); font-size: var(--font-size-s); }
+.header .meta .ended { margin-left: var(--space-2); }
 .header .spacer { flex: 1; }
 .main { flex: 1; min-height: 0; position: relative; }
 .button {

@@ -932,9 +932,13 @@ class Dump:
         written = self.manifest["filters"]["records"] or list(self.manifest["records"])
         for name in written:
             data = self.records[name]
+            layout = self.manifest["records"][name]
+            if raw.variable_field(layout) is not None:      # raw 1.14 spawn_args
+                data = raw.variable_bytes(data, [row["data"][: row["bytes"]].tobytes()
+                                                 for row in data], layout)
             cut = self.truncate.get(name, 0)
             if cut:
-                blob = data.tobytes()[:-cut]
+                blob = (data if isinstance(data, bytes) else data.tobytes())[:-cut]
                 data = np.frombuffer(blob, dtype=np.uint8)
             raw.write_records(out, name, data, compress)
         if self.summary is not None:
@@ -1045,11 +1049,11 @@ def collect(eng: Engine, params: dict, wall: float) -> tuple[Dump, dict]:
     write_time = np.where(e_rec["end"] == NULL64, end_time, e_rec["end"])
     e_rec = e_rec[np.argsort(write_time, kind="stable")]
 
-    # raw 1.13: the files of descs, blocks and waits, empty (no RV programs; rv() fills them)
+    # raw 1.13 and 1.14: the files of descs, blocks, waits and spawn_args, empty (no RV
+    # programs; rv() fills them)
     records = {"tasks": t_rec, "chunks": c_rec, "deps": d_rec, "charges": g_rec,
                "programs": p_rec, "marks": m_rec, "entries": e_rec,
-               **{name: np.zeros(0, dtype=raw.record_dtype(raw.LAYOUTS[name]))
-                  for name in sorted(raw.RAW_113_RECORDS)}}
+               **{name: empty_records(name) for name in raw.NEW_RECORDS}}
     w_rec = np.zeros(len(rec.waits), dtype=raw.record_dtype(raw.LAYOUTS["waits"]))
     if rec.waits:
         cols = list(zip(*rec.waits, strict=True))
@@ -1070,6 +1074,19 @@ def collect(eng: Engine, params: dict, wall: float) -> tuple[Dump, dict]:
     dump = Dump(manifest, summary, list(rec.strings), records,
                 extra={"site": site, "waits": w_rec})
     return dump, stats
+
+
+# spawn_args in memory: the struct in a fixed array of SPAWN_MAX bytes (Dump.write writes
+# records of variable length)
+SPAWN_MAX = 160
+SPAWN_ARGS = np.dtype([("gid", "<u4"), ("bytes", "<u4"), ("data", "u1", (SPAWN_MAX,))])
+
+
+def empty_records(name: str) -> np.ndarray:
+    """No records of type `name` (spawn_args: of the in-memory dtype SPAWN_ARGS)."""
+    if name == "spawn_args":
+        return np.zeros(0, dtype=SPAWN_ARGS)
+    return np.zeros(0, dtype=raw.record_dtype(raw.LAYOUTS[name]))
 
 
 def make_manifest(topo: Topology, params: dict) -> dict:
@@ -1099,7 +1116,7 @@ def make_summary(end_time: int, events: int, wall: float, records: dict) -> dict
               for i, name in enumerate(("warmup", "steady", "drain"))]
     return {"end_time": end_time, "events": events, "wall_seconds": round(wall, 3),
             "counts": {name: int(len(a)) for name, a in records.items()},
-            "fatal": None, "phases": phases}
+            "fatal": None, "ended": "finished", "phases": phases}
 
 
 def generate(tasks: int, seed: int, gpcs: int = 2, sms: int = 4, acc: bool = False,
@@ -1120,7 +1137,7 @@ def generate(tasks: int, seed: int, gpcs: int = 2, sms: int = 4, acc: bool = Fal
 
 
 # ---------------------------------------------------------------------------------------
-# Variant: RV programs (raw 1.13: pcs, an image, descs, blocks, waits)
+# Variant: RV programs (raw 1.13: pcs, an image, descs, blocks, waits; 1.14: spawn_args)
 # ---------------------------------------------------------------------------------------
 
 # raw 1.13 layouts that grow the 1.0 records: the task record of raw 1.11 (120 B) and the
@@ -1201,10 +1218,11 @@ def area_size(fields: list[dict]) -> int:
 
 
 def rv_dump(dump: Dump) -> Dump:
-    """The dump as one of RV programs (raw 1.13): one image holds every program; a task's pc
-    is the offset of the program action that invoked it; the matmuls have a call path; one
-    descs record per task, a kind 0 block per muon.vector task and a kind 1 block per spawn
-    task; the program waits (dump.extra) with their pcs."""
+    """The dump as one of RV programs (raw 1.13; spawn_args: 1.14): one image holds every
+    program; a task's pc is the offset of the program action that invoked it; the matmuls
+    have a call path; one descs record per task, a kind 0 block per muon.vector task, a kind
+    1 block and a spawn_args record per spawn task; the program waits (dump.extra) with their
+    pcs."""
     m = json.loads(json.dumps(dump.manifest))
     r = dump.records
     site = dump.extra["site"]
@@ -1285,29 +1303,39 @@ def rv_dump(dump: Dump) -> Dump:
     blocks["gid"][n:] = spawn["gid"]
     blocks["kind"][n:] = raw.BLOCK_SPAWN_ARGS
     blocks["kernel"][n:] = NULL16
-    blocks["bytes"][n:] = 16
-    sdata = np.zeros((len(spawn), 96), np.uint8)
+    # the started program's struct: 16 bytes, or 144 for an odd gid (more than the 96 that
+    # blocks keep; raw 1.14 spawn_args has it whole: the 16, then the bytes 16 to 143)
+    size = np.where(spawn["gid"] % 2 == 1, 144, 16)
+    blocks["bytes"][n:] = size
+    whole = np.zeros((len(spawn), SPAWN_MAX), np.uint8)
     sw = np.zeros((len(spawn), 4), np.uint32)
     sw[:, 0] = spawn["gid"]
     sw[:, 1] = 64
     sw[:, 2] = spawn["dst_base"].astype(np.int64) & 0xFFFFFFFF
     sw[:, 3] = 1
-    sdata[:, :16] = sw.view(np.uint8).reshape(len(spawn), 16)
-    blocks["data"][n:] = sdata
+    whole[:, :16] = sw.view(np.uint8).reshape(len(spawn), 16)
+    tail = (np.arange(16, SPAWN_MAX)[None, :] + spawn["gid"][:, None].astype(np.int64)) % 251
+    whole[:, 16:] = np.where(np.arange(16, SPAWN_MAX)[None, :] < size[:, None], tail, 0)
+    blocks["data"][n:] = whole[:, :96] * (np.arange(96)[None, :] < size[:, None])
+    spawn_args = np.zeros(len(spawn), dtype=SPAWN_ARGS)
+    spawn_args["gid"] = spawn["gid"]
+    spawn_args["bytes"] = size
+    spawn_args["data"] = whole
+    spawn_args = spawn_args[np.argsort(spawn_args["gid"], kind="stable")]
 
     waits["pc"] = waits["pc"] * 4
     waits = waits[np.argsort(waits["end"], kind="stable")]   # written when the wait ends
 
     m["records"] = {**m["records"], "tasks": TASKS_RV, "programs": PROGRAMS_RV,
                     "descs": raw.LAYOUTS["descs"], "blocks": raw.LAYOUTS["blocks"],
-                    "waits": raw.LAYOUTS["waits"]}
+                    "waits": raw.LAYOUTS["waits"], "spawn_args": raw.LAYOUTS["spawn_args"]}
     m["images"] = [image]
     m["call_paths"] = CALL_PATHS
     m["descriptor_abi"] = 4
     m["desc_fields"] = DESC_FIELDS
     m["kernels"] = KERNELS
     records = {**r, "tasks": tasks, "programs": programs, "descs": descs, "blocks": blocks,
-               "waits": waits}
+               "waits": waits, "spawn_args": spawn_args}
     summary = dict(dump.summary, counts={k: int(len(v)) for k, v in records.items()})
     return Dump(m, summary, dump.strings, records)
 
@@ -1388,7 +1416,7 @@ def crashed(dump: Dump, fraction: float) -> Dump:
         "programs": p[(p["end"] != NULL64) & (p["end"] < cut)],
         "marks": r["marks"][r["marks"]["time"] < cut],
         "entries": r["entries"][(r["entries"]["end"] != NULL64) & (r["entries"]["end"] < cut)],
-        "descs": r["descs"][:0], "blocks": r["blocks"][:0],
+        "descs": r["descs"][:0], "blocks": r["blocks"][:0], "spawn_args": r["spawn_args"][:0],
         "waits": r["waits"][(r["waits"]["end"] != NULL64) & (r["waits"]["end"] < cut)],
     }
     truncate = {"tasks": 50, "charges": 13}
@@ -1411,7 +1439,7 @@ def write_suite(out: Path) -> None:
     small.write(out / "small", compress=False)
     (out / "small.stats.json").write_text(json.dumps(stats, indent=1))
     small.write(out / "small-zstd", compress=True)
-    # raw 1.13: RV programs with descs, blocks and waits
+    # raw 1.13 and 1.14: RV programs with descs, blocks, waits and spawn_args
     rv, stats = timed("small-133", lambda: generate(20_000, 2, rv=True))
     rv.write(out / "small-133", compress=False)
     (out / "small-133.stats.json").write_text(json.dumps(stats, indent=1))
@@ -1447,8 +1475,8 @@ def main(argv: list[str] | None = None) -> None:
     ap.add_argument("--banks", type=int, default=0,
                     help="HBM as this many banks behind a hash link (former 2p-hbm-sliced.yaml)")
     ap.add_argument("--rv", action="store_true",
-                    help="RV programs with the raw 1.13 records (pcs, an image, descs, blocks, "
-                         "waits)")
+                    help="RV programs with the raw 1.13 and 1.14 records (pcs, an image, descs, "
+                         "blocks, waits, spawn_args)")
     ap.add_argument("--suite", action="store_true",
                     help="write tiny, small, medium, partial, crashed, small-zstd, small-133 "
                          "into OUT")

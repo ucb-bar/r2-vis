@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from 'react'
 import { fromDrop, fromFileList, type TraceFiles } from './data/files'
 import { WorkerPool, defaultPoolSize } from './data/pool'
 import { loadTrace, type Trace } from './data/trace'
+import type { Manifest } from './data/manifest'
 import { indexLabels } from './data/labels'
 import { ChargeCache } from './data/charges'
 import { ViewStore } from './state/viewstore'
@@ -239,6 +240,7 @@ export function App() {
           <span className="meta">
             {state.trace.name} · {state.trace.manifest.end_time.toLocaleString()} cycles ·{' '}
             {state.trace.facts.tasks.rows.toLocaleString()} tasks
+            <Ended manifest={state.trace.manifest} />
           </span>
         )}
         <span className="spacer" />
@@ -327,4 +329,14 @@ export function App() {
       </main>
     </div>
   )
+}
+
+/** How the run ended (format 1.16), when it did not finish normally: a panic (at the trace's
+ * last cycle; the message as a tooltip) or a fatal error (a deadlock included). */
+function Ended({ manifest }: { manifest: Manifest }) {
+  if (manifest.ended === 'panic') {
+    return <span className="badge warn ended" title={manifest.panic ?? undefined}>ended: panic at cycle {manifest.end_time.toLocaleString()}</span>
+  }
+  if (manifest.ended === 'fatal') return <span className="badge warn ended">ended: fatal</span>
+  return null
 }

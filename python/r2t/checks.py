@@ -41,6 +41,8 @@ def run(dump: RawDump, gids: np.ndarray, ch: Charges, stats: dict | None) -> lis
     errors += check_descs(dump)
     errors += check_blocks(dump)
     errors += check_waits(dump)
+    errors += check_spawn_args(dump)
+    errors += check_summary(dump)
     errors += check_write_channels(m, slots)
     # a dump without summary.json lacks the records of its open programs: orphans() counts
     # their charges for convert's note
@@ -446,6 +448,76 @@ def check_unique_gids(gids: np.ndarray) -> list[str]:
     return []
 
 
+SPAWN_ARGS_CHECKED = 65535                 # blocks.bytes (u16) equals spawn_args.bytes below
+
+
+def check_spawn_args(dump: RawDump) -> list[str]:
+    """Raw 1.14: no duplicate gid; the padding is zero; each gid that has a task record is a
+    spawn; with a kind 1 block of the same gid, the block's `bytes` equals `bytes` (for a
+    struct of less than 65,535 bytes) and its data is the first min(96, bytes) bytes."""
+    if not dump.recorded("spawn_args"):
+        return []
+    a = dump.records["spawn_args"]
+    errors = []
+    gid = np.sort(a["gid"].astype(np.int64))
+    dup = np.flatnonzero(np.diff(gid) == 0)
+    if len(dup):
+        errors.append(f"spawn_args: {len(dup)} duplicate gids, first {int(gid[dup[0]])}")
+    bad = dump.bad_padding.get("spawn_args", 0)
+    if bad:
+        errors.append(f"spawn_args: {bad} records whose padding is not zero")
+    t = dump.records["tasks"]
+    opcodes = dump.manifest.get("opcodes") or []
+    if len(a) and len(t) and "spawn" in opcodes:
+        order = np.argsort(t["gid"], kind="stable")
+        tg = t["gid"][order].astype(np.int64)
+        ag = a["gid"].astype(np.int64)
+        has = present(tg, ag)
+        row = order[np.minimum(np.searchsorted(tg, ag), len(tg) - 1)]
+        bad = has & (t["opcode"][row] != opcodes.index("spawn"))
+        if bad.any():
+            first = int(np.flatnonzero(bad)[0])
+            errors.append(f"spawn_args: {int(bad.sum())} records whose task is not a spawn, "
+                          f"first gid {int(ag[first])}: {opcodes[int(t['opcode'][row[first]])]}")
+    if not dump.recorded("blocks"):
+        return errors
+    blocks = dump.records["blocks"]
+    spawn = blocks[blocks["kind"] == raw.BLOCK_SPAWN_ARGS]
+    by_gid = {int(g): i for i, g in enumerate(spawn["gid"])}
+    sizes, prefixes = [], []
+    for i, g in enumerate(a["gid"]):
+        j = by_gid.get(int(g))
+        if j is None:
+            continue
+        n = int(a["bytes"][i])
+        if n < SPAWN_ARGS_CHECKED and int(spawn["bytes"][j]) != n:
+            sizes.append(f"gid {int(g)}: {n} B, block {int(spawn['bytes'][j])} B")
+        k = min(n, spawn["data"].shape[1])
+        if dump.array("spawn_args", i)[:k] != spawn["data"][j][:k].tobytes():
+            prefixes.append(f"gid {int(g)}")
+    if sizes:
+        errors.append(f"spawn_args: {len(sizes)} records whose bytes differ from the kind 1 "
+                      f"block, first {sizes[0]}")
+    if prefixes:
+        errors.append(f"spawn_args: {len(prefixes)} records whose first bytes differ from the "
+                      f"kind 1 block's data, first {prefixes[0]}")
+    return errors
+
+
+def check_summary(dump: RawDump) -> list[str]:
+    """Raw 1.14: summary.json `ended` is one of raw.ENDED, and `fatal` is not null exactly
+    when `ended` is "fatal"."""
+    if dump.summary is None or tuple(dump.manifest.get("version", (1, 0))) < (1, 14):
+        return []
+    ended = dump.summary.get("ended")
+    if ended not in raw.ENDED:
+        return [f"summary: ended is {ended!r}, not one of {', '.join(raw.ENDED)}"]
+    if (dump.summary.get("fatal") is not None) != (ended == "fatal"):
+        return [f"summary: ended is {ended!r} and fatal is "
+                f"{'null' if dump.summary.get('fatal') is None else 'not null'}"]
+    return []
+
+
 def gid_refs(dump: RawDump, ch: Charges) -> list[tuple[str, np.ndarray]]:
     """The non-null gid references of a dump, per field."""
     r = dump.records
@@ -456,7 +528,8 @@ def gid_refs(dump: RawDump, ch: Charges) -> list[tuple[str, np.ndarray]]:
                               ("programs.spawn", r["programs"], "spawn"),
                               ("descs.gid", r["descs"], "gid"),
                               ("blocks.gid", r["blocks"], "gid"),
-                              ("waits.producer", r["waits"], "producer")):
+                              ("waits.producer", r["waits"], "producer"),
+                              ("spawn_args.gid", r["spawn_args"], "gid")):
         values, null = nullable(rec, field)
         refs.append((label, values[~null].astype(np.int64)))
     refs.append(("charges.gid", ch.gid[~ch.gid_null].astype(np.int64)))
@@ -464,8 +537,8 @@ def gid_refs(dump: RawDump, ch: Charges) -> list[tuple[str, np.ndarray]]:
 
 
 def check_gid_refs(dump: RawDump, gids: np.ndarray, ch: Charges) -> list[str]:
-    """Every gid in chunks, deps, charges, programs.spawn, descs, blocks and waits.producer
-    has a task record."""
+    """Every gid in chunks, deps, charges, programs.spawn, descs, blocks, waits.producer and
+    spawn_args has a task record."""
     errors = []
     for label, values in gid_refs(dump, ch):
         missing = ~present(gids, values)

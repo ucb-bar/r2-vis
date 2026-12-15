@@ -8,7 +8,7 @@ TABLES = ["nodes", "pes", "lanes", "buses", "attachments", "links", "memories",
           "memory_ranges", "resources", "opcodes", "message_kinds", "dirs", "dep_states",
           "tasks", "chunks", "deps", "programs", "charges", "bins", "marks", "phases",
           "table_names", "entries", "usage", "rate_classes", "images", "call_paths",
-          "descs", "blocks", "waits"]
+          "descs", "blocks", "waits", "spawn_args"]
 
 HEADER = """\
 -- r2t views. Open the trace with `r2t-sql RUN.r2t [QUERY]`, or run DuckDB from inside the

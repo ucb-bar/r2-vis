@@ -312,6 +312,15 @@ TABLES: dict[str, tuple[str, dict[str, str]]] = {
         "program": "the program that waited (programs.id): the program on nu with start <= "
                    "start <= end",
     }),
+    "spawn_args": ("The whole argument structs of the started programs (format 1.16, raw "
+                   "1.14), sorted by gid: one row per spawn task of an RV program whose "
+                   "program started, when the dump could read the struct (blocks kind 1 has "
+                   "the same rows, with the first 96 bytes). Its fields from the source map. "
+                   "Empty when the dump has none.", {
+        "gid": "the spawn task (tasks.gid)",
+        "bytes": "size of the struct in bytes",
+        "data": "the argument struct (BLOB), `bytes` long",
+    }),
     "usage": ("Attribution (format 1.5): the charges summed per resource, charge block and "
               "owner, sorted by (resource, block, gid, program), so that a resource's rows "
               "are contiguous. A range [a, b): the blocks inside it from here, the two edge "

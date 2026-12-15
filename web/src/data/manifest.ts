@@ -36,6 +36,10 @@ export interface Manifest {
     absent_records?: string[]
   }
   end_time: number
+  /** format 1.16 (raw 1.14): how the run ended; null before, and for a dump without summary.json */
+  ended?: 'finished' | 'fatal' | 'panic' | null
+  /** format 1.16: the panic message when ended is "panic" */
+  panic?: string | null
   label: { fields: LabelField[]; format: string }
   /** bin b covers [origin + b * width, ...); origin from format 1.4 (before: 0) */
   bins: { width: number; count: number; origin?: number }

@@ -1,16 +1,17 @@
-"""The raw dump format of trace-raw.md v1.13 (reads 1.0 to 1.12): record layouts, null values, file
+"""The raw dump format of trace-raw.md v1.14 (reads 1.0 to 1.13): record layouts, null values, file
 access."""
 
 from __future__ import annotations
 
 import gzip
 import json
+import re
 from pathlib import Path
 
 import numpy as np
 import zstandard
 
-RAW_VERSION = (1, 13)
+RAW_VERSION = (1, 14)
 
 # Record layouts of trace-raw.md Section 4, as [name, type] in file order.
 LAYOUTS: dict[str, list[list[str]]] = {
@@ -55,6 +56,8 @@ LAYOUTS: dict[str, list[list[str]]] = {
         ["producer", "u32"], ["pc", "u32"], ["call_path", "u32"], ["nu", "u16"], ["pad", "u16"],
         ["pad2", "u32"],
     ],
+    # raw 1.14: the whole argument struct of each started program (records of variable length)
+    "spawn_args": [["gid", "u32"], ["bytes", "u32"], ["data", "u8[bytes]"]],
 }
 
 # Version 1.7 names two charge fields after their new meaning (trace-raw 4.4): the u32 at
@@ -68,9 +71,9 @@ USAGE_ONE = 65536   # usage of one slot (raw 1.7)
 
 # Record files that a dump of an earlier version does not list (read as absent).
 OPTIONAL_RECORDS = {"entries"}
-# Record files new in raw 1.13: not recorded before 1.13; from 1.13 written (empty when there
-# are no records) unless the filters drop them.
-RAW_113_RECORDS = {"descs", "blocks", "waits"}
+# Record files new in raw 1.13 and 1.14, by the version that brings them: not recorded before
+# it; from it written (empty when there are no records) unless the filters drop them.
+NEW_RECORDS = {"descs": (1, 13), "blocks": (1, 13), "waits": (1, 13), "spawn_args": (1, 14)}
 # blocks.kind (raw 1.13)
 BLOCK_MUON, BLOCK_SPAWN_ARGS = 0, 1
 
@@ -91,18 +94,98 @@ MESSAGE_KINDS = [
 
 DIR_READ, DIR_WRITE, DIR_WORK = 0, 1, 2
 
+# summary.json `ended` (raw 1.14)
+ENDED = ("finished", "fatal", "panic")
+
+# A byte array whose length is an earlier field of the record (raw 1.14): u8[NAME]
+_VARIABLE = re.compile(r"u8\[([A-Za-z_]\w*)\]$")
+VARIABLE_ALIGN = 8                         # a variable record is zero-padded to a multiple
+
 
 def field_type(kind: str) -> str | tuple[str, tuple[int]]:
     """The numpy type of a layout field type: `u8`, `u16`, `u32`, `u64`, or a byte array
-    `u8[N]` (raw 1.13). Another type: KeyError or ValueError."""
+    `u8[N]` (raw 1.13). Another type (also `u8[NAME]`): KeyError or ValueError."""
     if kind.startswith("u8[") and kind.endswith("]"):
         return (_NUMPY_TYPES["u8"], (int(kind[3:-1]),))
     return _NUMPY_TYPES[kind]
 
 
+def variable_field(layout: list[list[str]]) -> tuple[str, str] | None:
+    """(the byte array, its length field) of a layout whose last field is `u8[NAME]` (raw
+    1.14), else None. NAME must be an earlier unsigned field: else ValueError."""
+    if not layout:
+        return None
+    match = _VARIABLE.match(layout[-1][1])
+    if match is None:
+        return None
+    length = match.group(1)
+    if not any(name == length and kind in _NUMPY_TYPES for name, kind in layout[:-1]):
+        raise ValueError(f"u8[{length}] needs an earlier unsigned field {length}")
+    return layout[-1][0], length
+
+
 def record_dtype(layout: list[list[str]]) -> np.dtype:
-    """The packed little-endian numpy dtype of a record layout."""
-    return np.dtype([(name, field_type(kind)) for name, kind in layout])
+    """The packed little-endian numpy dtype of a record layout. A layout of variable length
+    (variable_field): the fields before the byte array, then `offset` (u64), the start of
+    the array in the file's bytes (read_variable)."""
+    if variable_field(layout) is None:
+        return np.dtype([(name, field_type(kind)) for name, kind in layout])
+    return np.dtype([(name, field_type(kind)) for name, kind in layout[:-1]]
+                    + [("offset", "<u8")])
+
+
+def head_dtype(layout: list[list[str]]) -> np.dtype:
+    """The packed dtype of the fields before the byte array of a variable layout."""
+    return np.dtype([(name, field_type(kind)) for name, kind in layout[:-1]])
+
+
+def padded(size: int) -> int:
+    """`size` rounded up to a multiple of VARIABLE_ALIGN."""
+    return -(-size // VARIABLE_ALIGN) * VARIABLE_ALIGN
+
+
+def read_variable(data: bytes, layout: list[list[str]]) -> tuple[np.ndarray, int, int]:
+    """The records of a file of variable length (record_dtype: `offset` points into `data`),
+    the bytes of a partial last record (dropped), and the count of records whose padding is
+    not zero."""
+    _, length = variable_field(layout)
+    head = head_dtype(layout)
+    at = head.fields[length][1]
+    size = head.fields[length][0].itemsize
+    starts: list[int] = []
+    bad_padding = 0
+    pos, n = 0, len(data)
+    while pos + head.itemsize <= n:
+        end = pos + head.itemsize + int.from_bytes(data[pos + at:pos + at + size], "little")
+        if pos + padded(end - pos) > n:
+            break
+        starts.append(pos)
+        if data[end:pos + padded(end - pos)].strip(b"\0"):
+            bad_padding += 1
+        pos += padded(end - pos)
+    out = np.zeros(len(starts), dtype=record_dtype(layout))
+    if starts:
+        index = np.asarray(starts, dtype=np.int64)[:, None] + np.arange(head.itemsize)
+        heads = np.frombuffer(data, dtype=np.uint8)[index].reshape(-1).view(head)
+        for name in head.names:
+            out[name] = heads[name]
+        out["offset"] = np.asarray(starts, dtype=np.uint64) + head.itemsize
+    return out, n - pos, bad_padding
+
+
+def variable_bytes(heads: np.ndarray, arrays: list[bytes], layout: list[list[str]]) -> bytes:
+    """The file content of records of variable length: per record its fields before the byte
+    array (`heads`, with the fields of head_dtype), the array, and zero padding."""
+    head = head_dtype(layout)
+    rows = np.zeros(len(heads), dtype=head)
+    for name in head.names:
+        rows[name] = heads[name]
+    data = rows.tobytes()
+    parts = []
+    for i, array in enumerate(arrays):
+        record = data[i * head.itemsize:(i + 1) * head.itemsize] + array
+        parts.append(record + bytes(padded(len(record)) - len(record)))
+    return b"".join(parts)
 
 
 def null_of(dtype: np.dtype) -> int:
@@ -159,9 +242,11 @@ def read_bytes(path: Path) -> bytes:
         return reader.read()
 
 
-def write_records(raw_dir: Path, name: str, records: np.ndarray, compress: bool) -> Path:
-    """Writes a record array as `name.bin` (or `name.bin.zst`)."""
-    data = records.tobytes()
+def write_records(raw_dir: Path, name: str, records: np.ndarray | bytes,
+                  compress: bool) -> Path:
+    """Writes a record array (or the bytes of variable records) as `name.bin` (or
+    `name.bin.zst`)."""
+    data = records if isinstance(records, bytes) else records.tobytes()
     if compress:
         path = raw_dir / f"{name}.bin.zst"
         path.write_bytes(zstandard.ZstdCompressor(level=3).compress(data))

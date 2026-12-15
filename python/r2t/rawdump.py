@@ -25,6 +25,10 @@ class RawDump:
     absent: list[str] = field(default_factory=list)
     # a record file in more than one form with equal contents (raw.record_bytes)
     warnings: list[str] = field(default_factory=list)
+    # records of variable length (raw 1.14): the file's bytes (records' `offset` points into
+    # them), and the count of records whose padding is not zero
+    blobs: dict[str, bytes] = field(default_factory=dict)
+    bad_padding: dict[str, int] = field(default_factory=dict)
 
     @property
     def partial(self) -> bool:
@@ -44,9 +48,24 @@ class RawDump:
         return "programs" not in self.absent
 
     def recorded(self, name: str) -> bool:
-        """The dump records `name` (raw 1.13 descs, blocks, waits: a raw 1.13 dump whose
+        """The dump records `name` (raw.NEW_RECORDS: a dump of their version or later whose
         filters keep the type)."""
         return name not in self.absent
+
+    def array(self, name: str, i: int) -> bytes:
+        """The byte array of record `i` of a file of variable length."""
+        layout = self.manifest["records"][name]
+        _, length = raw.variable_field(layout)
+        rec = self.records[name][i]
+        start = int(rec["offset"])
+        return self.blobs[name][start:start + int(rec[length])]
+
+    @property
+    def ended(self) -> str | None:
+        """summary.json `ended` (raw 1.14), or None (also before 1.14)."""
+        if tuple(self.manifest.get("version", (1, 0))) < (1, 14):
+            return None
+        return (self.summary or {}).get("ended")
 
 
 def load(raw_dir: Path) -> RawDump:
@@ -70,9 +89,11 @@ def load(raw_dir: Path) -> RawDump:
     version = tuple(manifest.get("version", (1, 0)))
     for name in raw.RECORD_FILES:
         layout = manifest.get("records", {}).get(name)
-        # descs, blocks, waits: not recorded before raw 1.13, nor when the filters drop them;
-        # else like the other files (a layout, and the file, empty when there are no records)
-        if name in raw.RAW_113_RECORDS and (version < (1, 13) or not kept(manifest, name)):
+        # descs, blocks, waits (1.13), spawn_args (1.14): not recorded before their version, nor
+        # when the filters drop them; else like the other files (a layout, and the file,
+        # empty when there are no records)
+        since = raw.NEW_RECORDS.get(name)
+        if since is not None and (version < since or not kept(manifest, name)):
             dump.absent.append(name)
             dump.records[name] = np.zeros(0, dtype=raw.record_dtype(raw.LAYOUTS[name]))
             continue
@@ -99,6 +120,14 @@ def load(raw_dir: Path) -> RawDump:
                                   f"no {name}.bin (or {name}.bin.zst, {name}.bin.gz)")
             dump.absent.append(name)
             dump.records[name] = np.zeros(0, dtype=dtype)
+            continue
+        if raw.variable_field(layout) is not None:
+            records, dropped, bad = raw.read_variable(data, layout)
+            dump.records[name], dump.blobs[name] = records, data
+            if dropped:
+                dump.dropped_bytes[name] = dropped
+            if bad:
+                dump.bad_padding[name] = bad
             continue
         whole = len(data) // dtype.itemsize * dtype.itemsize
         if whole != len(data):
@@ -173,13 +202,19 @@ def bridges_to_links(manifest: dict) -> None:
 def check_layout(name: str, layout: list[list[str]]) -> None:
     """The manifest layout must start with the Section 4 fields (the charges: of 1.6 or of
     1.7); later fields are allowed, and a later version may give a pad field a name and a
-    meaning (raw 1.10: programs `pad2` is `image`). A byte array is `u8[N]`."""
+    meaning (raw 1.10: programs `pad2` is `image`). A byte array is `u8[N]`, or (raw 1.14)
+    `u8[NAME]` as the last field."""
     expected = raw.LAYOUTS[name]
     try:
-        head = [[f[0], raw.field_type(f[1])] for f in layout[: len(expected)]]
+        variable = raw.variable_field(layout)
+        fixed = layout[:-1] if variable else layout
+        head = [[f[0], raw.field_type(f[1])] for f in fixed[: len(expected)]]
+        if variable:
+            head.append([layout[-1][0], layout[-1][1]])
     except (KeyError, ValueError):
         raise FormatError(f"layout of {name} has an unknown field type: {layout}") from None
-    want = [[f[0], raw.field_type(f[1])] for f in expected]
+    want = [[f[0], f[1] if raw.variable_field(expected) and f is expected[-1]
+             else raw.field_type(f[1])] for f in expected]
     same = len(head) == len(want) and all(
         h == e or (e[0].startswith("pad") and h[1] == e[1]) for h, e in zip(head, want))
     if not same and not (name == "charges" and [list(f) for f in layout[:8]] == raw.CHARGES_17):

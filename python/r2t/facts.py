@@ -178,6 +178,27 @@ def blocks_table(rec: np.ndarray) -> pa.Table:
     })
 
 
+def spawn_args_table(rec: np.ndarray, blob: bytes | None) -> pa.Table:
+    """The whole argument structs of the started programs (raw 1.14), sorted by gid. `data`:
+    `bytes` long, from the file's bytes at each record's `offset`."""
+    rec = rec[np.argsort(rec["gid"], kind="stable")]
+    n = rec["bytes"].astype(np.int64)
+    ends = np.cumsum(n)
+    offsets = np.concatenate([[0], ends])
+    shift = rec["offset"].astype(np.int64) - offsets[:-1]
+    index = np.repeat(shift, n) + np.arange(int(offsets[-1]))
+    data = np.frombuffer(blob or b"", dtype=np.uint8)[index]
+    kind = pa.binary() if offsets[-1] < 2**31 else pa.large_binary()
+    width = np.int32 if kind == pa.binary() else np.int64
+    column = pa.Array.from_buffers(kind, len(n), [None, pa.py_buffer(offsets.astype(width)),
+                                                  pa.py_buffer(np.ascontiguousarray(data))])
+    return pa.table({
+        "gid": pa.array(rec["gid"].astype(np.int32)),
+        "bytes": pa.array(n),
+        "data": column,
+    })
+
+
 def waits_table(rec: np.ndarray, programs: np.ndarray) -> pa.Table:
     """The nu.waits of the RV programs (raw 1.13), sorted by (nu, start); `program` as
     tasks.program, by the wait's start."""
