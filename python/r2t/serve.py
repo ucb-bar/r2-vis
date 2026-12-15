@@ -32,17 +32,20 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import os
 import re
 import secrets
 import sys
-from dataclasses import dataclass
+import threading
+import time
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import quote, unquote
 
-from r2t.servecache import CACHE_NAME, DEFAULT_DEPTH, Conversions, Found, last_write, scan
+from r2t.servecache import (CACHE_NAME, DEFAULT_DEPTH, Conversions, Found, kind_of, last_write,
+                            scan)
 
 HOST = "127.0.0.1"
 DEFAULT_PORT = 8765
@@ -52,54 +55,94 @@ CHUNK = 1 << 20
 SOURCES = "sources"                        # source maps inside a trace (format 1.10)
 LINKS = 8                                  # print one link per trace up to this many
 RANGE = re.compile(r"bytes=(\d*)-(\d*)$")
+REUSE_S = 2.0                              # index.json reuses a scan this young
 
 
-@dataclass(frozen=True)
 class Catalog:
     """The traces that the server shows: processed traces and raw dumps up to `depth` levels
-    below the given directories (scanned at each request), and the conversions of the raw
-    dumps."""
+    below the given directories, and the conversions of the raw dumps.
 
-    roots: tuple[Path, ...]
-    depth: int
-    conversions: Conversions
+    A scan of the directories can take a large fraction of a second (thousands of
+    directories), and the GUI sends tens of file requests per open. So the catalog keeps the
+    last scan: index.json scans again (or uses a scan younger than REUSE_S), and a file
+    request uses the kept entries. It scans again only for a name that it does not have (a
+    trace added since the last scan), or for an entry whose directory is no longer a trace
+    or a dump (removed since). The status fields of index.json are read on each request."""
 
-    def entries(self) -> dict[str, Found]:
-        return {f.name: f for f in scan(self.roots, self.depth, self.conversions.cache)}
+    def __init__(self, roots: tuple[Path, ...], depth: int, conversions: Conversions):
+        self.roots = roots
+        self.depth = depth
+        self.conversions = conversions
+        self.lock = threading.Lock()
+        self.found: dict[str, Found] = {}
+        self.scanned = -math.inf            # time.monotonic() of the last scan
+
+    def entries(self, max_age: float = 0.0) -> dict[str, Found]:
+        """The entries of a scan at most `max_age` seconds old (a new scan if there is none).
+        One scan at a time: a request that waits for another's scan uses it."""
+        asked = time.monotonic()
+        with self.lock:
+            if self.scanned < asked - max_age:
+                found = scan(self.roots, self.depth, self.conversions.cache)
+                self.found = {f.name: f for f in found}
+                self.scanned = time.monotonic()
+            return self.found
+
+    def entry(self, name: str) -> Found | None:
+        """The entry of a name, if it is still a trace or a dump of the same kind."""
+        f = self.entries(max_age=math.inf).get(name)
+        if f is None or not still_there(f):
+            f = self.entries().get(name)
+        return f if f is not None and still_there(f) else None
 
     def index(self) -> dict:
         listed = []
-        for name, f in self.entries().items():
-            entry: dict = {"name": name, "path": str(f.path), "kind": "raw" if f.raw else "trace",
-                           "modified": last_write(f.path, f.raw)}
-            if f.raw:
-                entry.update(self.conversions.status(f.path))
-                out = self.conversions.output(f.path)
-                entry["files"] = files_of(out) if out is not None else {}
-            else:
-                entry["files"] = files_of(f.path)
-            listed.append(entry)
+        for name, f in self.entries(max_age=REUSE_S).items():
+            try:
+                listed.append(self.listing(name, f))
+            except OSError:                     # removed since the scan that is reused
+                continue
         return {"traces": listed}
+
+    def listing(self, name: str, f: Found) -> dict:
+        """The index entry of a trace or a dump (OSError if it is gone)."""
+        entry: dict = {"name": name, "path": str(f.path), "kind": "raw" if f.raw else "trace",
+                       "modified": last_write(f.path, f.raw)}
+        if f.raw:
+            entry.update(self.conversions.status(f.path))
+            out = self.conversions.output(f.path)
+            entry["files"] = files_of(out) if out is not None else {}
+        else:
+            entry["files"] = files_of(f.path)
+        return entry
 
     def file(self, trace: str, name: str) -> Path | dict | None:
         """The file, if it is a regular file directly inside a listed trace (or a raw dump's
         conversion); a raw dump without a conversion gives its status; else None."""
-        f = self.entries().get(trace)
+        f = self.entry(trace)
         if f is None:
             return None
         root = self.conversions.output(f.path) if f.raw else f.path
         if root is None:
             return self.conversions.status(f.path)
-        if name not in files_of(root):
+        try:
+            if name not in files_of(root):
+                return None
+        except OSError:                         # removed while we look
             return None
         return root / name
 
     def convert(self, trace: str) -> dict | None:
         """Starts the conversion of a raw entry; its status, or None for no such entry."""
-        f = self.entries().get(trace)
+        f = self.entry(trace)
         if f is None or not f.raw:
             return None
         return self.conversions.start(f.path)
+
+
+def still_there(f: Found) -> bool:
+    """Whether the directory of an entry is still a trace or a dump of the same kind."""
+    return kind_of(f.path) == ("raw" if f.raw else "trace")
 
 
 def files_of(trace: Path) -> dict[str, int]:
@@ -182,7 +225,15 @@ def make_handler(catalog: Catalog, token: str, origins: frozenset[str], verbose:
                 self.wfile.write(data)
 
         def send_file(self, path: Path, body: bool) -> None:
-            size = path.stat().st_size
+            try:
+                f = path.open("rb")
+            except OSError:                     # removed since the lookup
+                return self.fail(HTTPStatus.NOT_FOUND)
+            with f:
+                self.send_open_file(f, path, body)
+
+        def send_open_file(self, f, path: Path, body: bool) -> None:
+            size = os.fstat(f.fileno()).st_size
             span = byte_range(self.headers.get("Range"), size)
             if span is None:
                 self.send_response(HTTPStatus.REQUESTED_RANGE_NOT_SATISFIABLE)
@@ -204,15 +255,14 @@ def make_handler(catalog: Catalog, token: str, origins: frozenset[str], verbose:
             self.end_headers()
             if not body:
                 return
-            with path.open("rb") as f:
-                f.seek(lo)
-                left = hi - lo
-                while left > 0:
-                    chunk = f.read(min(CHUNK, left))
-                    if not chunk:
-                        break
-                    self.wfile.write(chunk)
-                    left -= len(chunk)
+            f.seek(lo)
+            left = hi - lo
+            while left > 0:
+                chunk = f.read(min(CHUNK, left))
+                if not chunk:
+                    break
+                self.wfile.write(chunk)
+                left -= len(chunk)
 
         def cors(self, preflight: bool = False) -> None:
             origin = self.headers.get("Origin")
